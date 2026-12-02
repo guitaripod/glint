@@ -1,0 +1,19 @@
+[package]
+name = "glint"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+description = "Fast screenshots for KDE Plasma Wayland, straight through KWin ScreenShot2"
+repository = "https://github.com/guitaripod/glint"
+
+[dependencies]
+anyhow = "1"
+gtk = { package = "gtk4", version = "0.11" }
+libc = "0.2"
+png = "0.18"
+zbus = { version = "5", features = ["blocking-api"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = true
