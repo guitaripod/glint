@@ -1116,23 +1116,21 @@ fn render_output(
     let y = (selection.y * factor).round().max(0.0) as u32;
     let width = (selection.width * factor).round().max(1.0) as u32;
     let height = (selection.height * factor).round().max(1.0) as u32;
-    let cropped = image.crop(
-        x.min(image.width.saturating_sub(1)),
-        y.min(image.height.saturating_sub(1)),
-        width.min(image.width - x.min(image.width.saturating_sub(1))),
-        height.min(image.height - y.min(image.height.saturating_sub(1))),
-    )?;
+    let native_x = x.min(image.width.saturating_sub(1));
+    let native_y = y.min(image.height.saturating_sub(1));
+    let native_width = width.min(image.width - native_x);
+    let native_height = height.min(image.height - native_y);
 
-    let surface = crate::fx::surface(&cropped)
-        .ok_or_else(|| anyhow::anyhow!("could not build the output surface"))?;
     let mut target = cairo::ImageSurface::create(
         cairo::Format::Rgb24,
-        cropped.width as i32,
-        cropped.height as i32,
+        native_width as i32,
+        native_height as i32,
     )?;
     {
+        let base = crate::fx::surface_of(image, native_x, native_y, native_width, native_height)
+            .ok_or_else(|| anyhow::anyhow!("could not build the output surface"))?;
         let context = cairo::Context::new(&target)?;
-        let _ = context.set_source_surface(&surface, 0.0, 0.0);
+        let _ = context.set_source_surface(&base, 0.0, 0.0);
         context.paint().ok();
         editor::paint_shapes(
             &context,
@@ -1144,18 +1142,18 @@ fn render_output(
     target.flush();
     let stride = target.stride() as usize;
     let data = target.data()?;
-    let mut rgb = Vec::with_capacity(cropped.width as usize * cropped.height as usize * 3);
-    for row in 0..cropped.height as usize {
-        let line = &data[row * stride..row * stride + cropped.width as usize * 4];
-        for pixel in line.chunks_exact(4) {
-            rgb.push(pixel[2]);
-            rgb.push(pixel[1]);
-            rgb.push(pixel[0]);
+    let row_bytes = native_width as usize * 3;
+    let row_stride = native_width as usize * 4;
+    let mut rgb = vec![0u8; row_bytes * native_height as usize];
+    for (row, out) in rgb.chunks_exact_mut(row_bytes).enumerate() {
+        let line = &data[row * stride..row * stride + row_stride];
+        for (pixel, out_pixel) in line.chunks_exact(4).zip(out.chunks_exact_mut(3)) {
+            out_pixel.copy_from_slice(&[pixel[2], pixel[1], pixel[0]]);
         }
     }
     Ok(Image {
-        width: cropped.width,
-        height: cropped.height,
+        width: native_width,
+        height: native_height,
         rgb,
         scale: image.scale,
         screen: image.screen.clone(),

@@ -103,6 +103,7 @@ fn capture_preset(options: Options, target: Target, native: bool) -> Result<()> 
     trace_stage("bus-connected");
     let capture_started = Instant::now();
     let image = client.capture(target, native, options.cursor)?;
+    trace_stage("captured");
     deliver(
         image,
         &options,
@@ -120,7 +121,9 @@ fn deliver(
     save: bool,
 ) -> Result<()> {
     let encode_started = Instant::now();
+    let (width, height, scale) = (image.width, image.height, image.scale);
     let png = pipeline::encode_png(&image)?;
+    drop(image);
     let encode = encode_started.elapsed();
     trace_stage("encoded");
 
@@ -144,9 +147,9 @@ fn deliver(
     if options.verbose {
         eprintln!(
             "glint: {}×{} @ {}× — capture {} ms, png {} ms",
-            image.width,
-            image.height,
-            image.scale,
+            width,
+            height,
+            scale,
             capture.as_millis(),
             encode.as_millis()
         );
@@ -158,7 +161,7 @@ fn deliver(
             .and_then(|path| path.file_name())
             .map(|name| name.to_string_lossy().to_string())
             .unwrap_or_else(|| "copied to clipboard".to_string());
-        let body = format!("{} × {} · {location}", image.width, image.height);
+        let body = format!("{width} × {height} · {location}");
         pipeline::notify("Screenshot", &body, saved_path.as_deref());
     }
 

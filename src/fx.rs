@@ -167,25 +167,40 @@ fn box_blur_vertical(channel: &mut [f32], width: usize, height: usize, radius: u
 }
 
 pub fn surface(image: &Image) -> Option<cairo::ImageSurface> {
-    let width = image.width as i32;
-    let height = image.height as i32;
-    let stride = width as usize * 4;
-    let mut data = vec![0u8; stride * height as usize];
-    for y in 0..height as usize {
-        for x in 0..width as usize {
-            let pixel = (y * width as usize + x) * 3;
-            let out = y * stride + x * 4;
-            data[out] = image.rgb[pixel + 2];
-            data[out + 1] = image.rgb[pixel + 1];
-            data[out + 2] = image.rgb[pixel];
-            data[out + 3] = 0xff;
+    surface_of(image, 0, 0, image.width, image.height)
+}
+
+/// Builds an ARGB32 cairo surface holding exactly the requested sub-rectangle of `image`.
+pub fn surface_of(
+    image: &Image,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+) -> Option<cairo::ImageSurface> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    if x.checked_add(width)? > image.width || y.checked_add(height)? > image.height {
+        return None;
+    }
+    let width = width as usize;
+    let height = height as usize;
+    let stride = width * 4;
+    let mut data = vec![0u8; stride * height];
+    for row in 0..height {
+        let start = ((y as usize + row) * image.width as usize + x as usize) * 3;
+        let source = image.rgb.get(start..start + width * 3)?;
+        let line = &mut data[row * stride..row * stride + stride];
+        for (pixel, out) in source.chunks_exact(3).zip(line.chunks_exact_mut(4)) {
+            out.copy_from_slice(&[pixel[2], pixel[1], pixel[0], 0xff]);
         }
     }
     cairo::ImageSurface::create_for_data(
         data,
         cairo::Format::Rgb24,
-        width,
-        height,
+        width as i32,
+        height as i32,
         stride as i32,
     )
     .ok()
@@ -249,4 +264,20 @@ mod tests {
         assert_eq!(value(1, 1), value(6, 6));
         assert_ne!(value(1, 1), value(12, 1));
     }
+
+    #[test]
+    fn surface_of_extracts_the_requested_rectangle() {
+        let source = Image {
+            width: 4,
+            height: 3,
+            rgb: (0..36).collect(),
+            scale: 1.0,
+            screen: None,
+        };
+        let surface = surface_of(&source, 1, 1, 2, 1).unwrap();
+        assert_eq!((surface.width(), surface.height()), (2, 1));
+        assert!(surface_of(&source, 3, 1, 2, 1).is_none());
+        assert!(surface_of(&source, 0, 0, 0, 3).is_none());
+    }
 }
+

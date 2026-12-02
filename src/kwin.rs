@@ -137,36 +137,36 @@ fn read_pixels(read_end: OwnedFd, metadata: &HashMap<String, OwnedValue>) -> Res
     let screen = field_string(metadata, "screen");
     let format = field_u32(metadata, "format").unwrap_or(16);
 
-    let read_started = std::time::Instant::now();
-    let mut file = File::from(read_end);
-    let mut raw = Vec::with_capacity(stride * height as usize);
-    file.read_to_end(&mut raw)
-        .context("reading pixels from KWin")?;
-    let read_time = read_started.elapsed();
-
-    let needed = stride * height as usize;
-    if raw.len() < needed {
-        bail!(
-            "KWin wrote {} bytes, expected {needed} for {width}×{height}",
-            raw.len()
-        );
+    if width == 0 || height == 0 {
+        bail!("KWin returned an empty image ({width}×{height})");
     }
-
-    let repack_started = std::time::Instant::now();
     let layout = pixel_layout(format)?;
     let row_bytes = width as usize * layout.bytes_per_pixel();
-    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-    for row in 0..height as usize {
-        let start = row * stride;
-        let pixels = &raw[start..start + row_bytes];
-        layout.push_rgb(pixels, &mut rgb);
+    if stride < row_bytes {
+        bail!("KWin sent a stride of {stride} bytes for {width} pixels, needs {row_bytes}");
+    }
+
+    let mut file = File::from(read_end);
+    let mut row = vec![0u8; stride];
+    let mut rgb = Vec::with_capacity(row_bytes * height as usize);
+    let mut read_time = std::time::Duration::ZERO;
+    let mut repack_time = std::time::Duration::ZERO;
+    for _ in 0..height {
+        let read_started = std::time::Instant::now();
+        file.read_exact(&mut row)
+            .context("reading pixels from KWin")?;
+        read_time += read_started.elapsed();
+
+        let repack_started = std::time::Instant::now();
+        layout.push_rgb(&row[..row_bytes], &mut rgb);
+        repack_time += repack_started.elapsed();
     }
 
     if std::env::var_os("GLINT_TRACE").is_some() {
         eprintln!(
             "glint: read {} ms, repack {} ms ({width}x{height} format {format})",
             read_time.as_millis(),
-            repack_started.elapsed().as_millis()
+            repack_time.as_millis()
         );
     }
 
@@ -273,33 +273,6 @@ fn describe_bus_error(error: zbus::Error) -> anyhow::Error {
     }
 }
 
-impl Image {
-    pub fn crop(&self, x: u32, y: u32, width: u32, height: u32) -> Result<Image> {
-        if x + width > self.width || y + height > self.height {
-            bail!(
-                "crop {}×{} at {x},{y} exceeds image {}×{}",
-                width,
-                height,
-                self.width,
-                self.height
-            );
-        }
-        let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
-        for row in y..y + height {
-            let start = ((row * self.width + x) * 3) as usize;
-            let end = start + width as usize * 3;
-            rgb.extend_from_slice(&self.rgb[start..end]);
-        }
-        Ok(Image {
-            width,
-            height,
-            rgb,
-            scale: self.scale,
-            screen: self.screen.clone(),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,30 +294,5 @@ mod tests {
         let word = (3 << 30) | (1023 << 20) | (511 << 10) | 0;
         let decoded = decode(&PixelLayout::TenBit { bgr: true }, word);
         assert_eq!(decoded, vec![0, 127, 255]);
-    }
-
-    #[test]
-    fn crop_extracts_the_requested_rows() {
-        let image = Image {
-            width: 2,
-            height: 2,
-            rgb: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
-            scale: 1.0,
-            screen: None,
-        };
-        let cropped = image.crop(0, 1, 2, 1).unwrap();
-        assert_eq!(cropped.rgb, vec![7, 8, 9, 10, 11, 12]);
-    }
-
-    #[test]
-    fn crop_beyond_bounds_is_rejected() {
-        let image = Image {
-            width: 2,
-            height: 2,
-            rgb: vec![0; 12],
-            scale: 1.0,
-            screen: None,
-        };
-        assert!(image.crop(1, 0, 2, 1).is_err());
     }
 }

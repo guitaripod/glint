@@ -31,6 +31,8 @@ pub fn copy_to_clipboard(png: &[u8]) -> Result<()> {
         .arg("--type")
         .arg("image/png")
         .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
         .spawn()
         .context("wl-copy is not installed")?;
     child
@@ -123,7 +125,11 @@ fn civil_date(days_since_epoch: i64) -> (i64, u32, u32) {
 
 pub fn notify(summary: &str, body: &str, icon: Option<&Path>) {
     let mut command = Command::new("notify-send");
-    command.arg("--app-name").arg("glint");
+    command
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .arg("--app-name")
+        .arg("glint");
     if let Some(icon) = icon {
         command.arg("--icon").arg(icon);
     }
