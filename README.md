@@ -18,11 +18,11 @@ Plasma 6.8.3, KWin 6.8.3, four outputs (3840×2160 + 1920×1200 + 2160×3840 por
 
 | what | glint | Spectacle 6.8.3 |
 | --- | --- | --- |
-| one 4K output, saved to disk (whole process) | **58–64 ms** | 381 ms |
-| whole workspace, 7920×3997 (whole process) | **187–198 ms** | 3442 ms |
+| region: overlay on screen → selection → saved | **83 ms** | ~3400 ms |
+| region: overlay visible | **~50 ms** (dim fully drawn by ~80 ms) | ~3400 ms |
+| one 4K output, saved to disk (whole process) | **68 ms** | 381 ms |
+| whole workspace, 7920×3997 (whole process) | **199 ms** | 3442 ms |
 | 500×350 rectangle | **17 ms** | — |
-| region after the mouse release | **< 5 ms** | — |
-| selection overlay on screen (4 outputs) | **~170 ms** | ~3400 ms before the overlay appears |
 | clipboard through `xdg-desktop-portal` | not used | ~400 ms of PNG re-encode |
 
 The capture is `org.kde.KWin.ScreenShot2.CaptureArea` / `CaptureScreen`: KWin
@@ -35,14 +35,17 @@ everything else in the budget is our PNG encode and clipboard handover.
    compression before answering — that alone is ~400 ms for a 4K frame.
 2. **No stitch.** Tools that capture "the desktop" compose all outputs into one
    surface at `ceil(max scale)`. With one 200 %-scale display that is 15840×7994
-   RGBA, 506 MB. glint asks for one rectangle, or one output, and nothing else.
+   RGBA, 506 MB. glint asks for one output, and one rectangle, and nothing else.
 3. **No toolkit tax.** Spectacle is Qt + KF6 and spends most of its cold start in
-   the dynamic loader; glint is a single Rust binary with GTK4 for the overlay only.
-4. **The overlay stays up during the capture.** `hide-caller-windows` makes KWin
-   render a second pass without any window of the calling process, so there is no
-   hide/show flash, no freeze of the desktop, and the dim you selected through is
-   provably absent from the output (verified: RMSE 0 against the same rectangle
-   captured without an overlay).
+   the dynamic loader. glint starts in 5 ms, and the two things that dominated its
+   own start-up are gone: GSK's Vulkan renderer costs 100–150 ms on first frame
+   (glint pins `GSK_RENDERER=cairo`, which needs 2 ms and paints a frame in 105 µs),
+   and window mapping is overlapped with the capture by doing the capture on a
+   worker thread.
+4. **The selection is a frozen frame, not a live window.** The overlay shows the
+   output KWin already captured, so the screenshot is exactly what you selected,
+   there is no round trip after the mouse release, and no translucent-window
+   compositing (which is also why the cairo renderer is usable at all).
 
 ## Design
 
@@ -81,13 +84,14 @@ clear the stock Spectacle rectangle action if you want glint to own the key.
 ```
 
 In the overlay: drag to select, `Esc` or right click cancels, `Enter` accepts the
-current selection.
+current selection. The overlay covers the output under the cursor; `glint full` is
+the one that spans every display.
 
 ## Requirements
 
 KDE Plasma 6 with KWin on Wayland, GTK4 (runtime), `wl-copy` from wl-clipboard,
 `notify-send` for the confirmation. X11 and wlroots compositors are not supported;
-`CaptureArea` and the `hide-caller-windows` semantics are KWin's.
+`org.kde.KWin.ScreenShot2` is KWin's.
 
 ## Tests
 

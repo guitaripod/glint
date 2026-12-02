@@ -15,6 +15,7 @@ pub struct Image {
     pub height: u32,
     pub rgb: Vec<u8>,
     pub scale: f64,
+    pub screen: Option<String>,
 }
 
 pub struct Client {
@@ -136,6 +137,10 @@ fn make_pipe() -> Result<(OwnedFd, OwnedFd)> {
     if status != 0 {
         bail!("pipe2 failed: {}", std::io::Error::last_os_error());
     }
+    let pipe_size = unsafe { libc::fcntl(fds[0], libc::F_SETPIPE_SZ, 1 << 20) };
+    if std::env::var_os("GLINT_TRACE").is_some() {
+        eprintln!("glint: pipe buffer {pipe_size} bytes");
+    }
     let read_end = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let write_end = unsafe { OwnedFd::from_raw_fd(fds[1]) };
     Ok((read_end, write_end))
@@ -146,12 +151,15 @@ fn read_pixels(read_end: OwnedFd, metadata: &HashMap<String, OwnedValue>) -> Res
     let height = field_u32(metadata, "height")?;
     let stride = field_u32(metadata, "stride")? as usize;
     let scale = field_f64(metadata, "scale").unwrap_or(1.0);
+    let screen = field_string(metadata, "screen");
     let format = field_u32(metadata, "format").unwrap_or(16);
 
+    let read_started = std::time::Instant::now();
     let mut file = File::from(read_end);
     let mut raw = Vec::with_capacity(stride * height as usize);
     file.read_to_end(&mut raw)
         .context("reading pixels from KWin")?;
+    let read_time = read_started.elapsed();
 
     let needed = stride * height as usize;
     if raw.len() < needed {
@@ -161,6 +169,7 @@ fn read_pixels(read_end: OwnedFd, metadata: &HashMap<String, OwnedValue>) -> Res
         );
     }
 
+    let repack_started = std::time::Instant::now();
     let layout = pixel_layout(format)?;
     let row_bytes = width as usize * layout.bytes_per_pixel();
     let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
@@ -170,11 +179,20 @@ fn read_pixels(read_end: OwnedFd, metadata: &HashMap<String, OwnedValue>) -> Res
         layout.push_rgb(pixels, &mut rgb);
     }
 
+    if std::env::var_os("GLINT_TRACE").is_some() {
+        eprintln!(
+            "glint: read {} ms, repack {} ms ({width}x{height} format {format})",
+            read_time.as_millis(),
+            repack_started.elapsed().as_millis()
+        );
+    }
+
     Ok(Image {
         width,
         height,
         rgb,
         scale,
+        screen,
     })
 }
 
@@ -196,8 +214,13 @@ impl PixelLayout {
     fn push_rgb(&self, pixels: &[u8], rgb: &mut Vec<u8>) {
         match self {
             Self::Rgbx => {
-                for pixel in pixels.chunks_exact(4) {
-                    rgb.extend_from_slice(&pixel[..3]);
+                let start = rgb.len();
+                rgb.resize(start + pixels.len() / 4 * 3, 0);
+                for (pixel, out) in pixels
+                    .chunks_exact(4)
+                    .zip(rgb[start..].chunks_exact_mut(3))
+                {
+                    out.copy_from_slice(&pixel[..3]);
                 }
             }
             Self::Word => {
@@ -250,6 +273,12 @@ fn field_f64(metadata: &HashMap<String, OwnedValue>, key: &str) -> Option<f64> {
     metadata.get(key).and_then(|value| f64::try_from(value).ok())
 }
 
+fn field_string(metadata: &HashMap<String, OwnedValue>, key: &str) -> Option<String> {
+    let value = metadata.get(key)?;
+    let text: &str = value.downcast_ref().ok()?;
+    Some(text.to_string())
+}
+
 fn describe_bus_error(error: zbus::Error) -> anyhow::Error {
     let text = error.to_string();
     if text.contains("NoAuthorized") {
@@ -283,6 +312,7 @@ impl Image {
             height,
             rgb,
             scale: self.scale,
+            screen: self.screen.clone(),
         })
     }
 }
@@ -317,6 +347,7 @@ mod tests {
             height: 2,
             rgb: vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12],
             scale: 1.0,
+            screen: None,
         };
         let cropped = image.crop(0, 1, 2, 1).unwrap();
         assert_eq!(cropped.rgb, vec![7, 8, 9, 10, 11, 12]);
@@ -329,6 +360,7 @@ mod tests {
             height: 2,
             rgb: vec![0; 12],
             scale: 1.0,
+            screen: None,
         };
         assert!(image.crop(1, 0, 2, 1).is_err());
     }

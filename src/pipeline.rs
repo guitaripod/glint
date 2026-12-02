@@ -14,6 +14,12 @@ pub fn encode_png(image: &Image) -> Result<Vec<u8>> {
         encoder.set_color(png::ColorType::Rgb);
         encoder.set_depth(png::BitDepth::Eight);
         encoder.set_compression(png::Compression::Fast);
+        encoder.set_filter(match std::env::var("GLINT_PNG_FILTER").as_deref() {
+            Ok("none") => png::Filter::NoFilter,
+            Ok("up") => png::Filter::Up,
+            Ok("sub") => png::Filter::Sub,
+            _ => png::Filter::Adaptive,
+        });
         let mut writer = encoder.write_header().context("png header")?;
         writer.write_image_data(&image.rgb).context("png data")?;
     }

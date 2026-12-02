@@ -64,27 +64,35 @@ are captured by a second render pass that does not contain the overlay.
 
 ```
 keybind → glint
-  ├─ GTK4 fullscreen overlay per monitor (translucent ARGB, ~40 ms to map)
-  │    drag → selection rect in global logical coords
-  │    Esc cancels, release accepts
-  └─ capture while the overlay is still up (hide-caller-windows)
-       ├─ selection on a scaled output → CaptureScreen(name, native) then crop by s
-       └─ selection on a 100 % output  → CaptureArea(logical), already 1:1
-     → PNG (fast compression) → wl-copy → ~/Pictures/Screenshots → notification
+  ├─ worker thread: CaptureActiveScreen(native) ── 40 ms, output name from KWin
+  │    → box/nearest resample to logical size, RGB→BGR for cairo
+  ├─ main thread: GTK4 window on the matching output, showing that frozen frame
+  │    drag → selection in image pixels; Esc / right click cancels
+  └─ crop the frozen frame (no second capture) → PNG → wl-copy → file → notification
 ```
 
-Why capture after the drag instead of freezing the desktop first: the frozen-desktop
-model is what forces the 506 MB canvas. KWin can render an exact rectangle on demand,
-so the work is proportional to the selection instead of to the workspace.
+Two decisions carry the numbers.
 
-Why `CaptureScreen` + crop for a single-output selection: `CaptureArea` with
-`native-resolution` upscales a 100 %-scale area to the maximum scale of the session, so
-a crop of DP-1 comes back 2× blurred on this rig. `CaptureScreen` renders at that
-output's own scale and is exact; the extra bytes are a 33 MB readback, a few ms.
+**The selection is a frozen frame.** The first version kept a translucent overlay over
+the live desktop and captured after the drag, using `hide-caller-windows` so KWin's
+second render pass excluded the overlay. That works, but a translucent window forces
+GSK's Vulkan renderer: 100–150 ms to first frame. The cairo renderer maps in 2 ms and
+paints this overlay in 105 µs, but its Wayland surfaces have no alpha, so a translucent
+overlay turns into an opaque black rectangle. Freezing the output first makes the
+overlay opaque by design, which makes cairo usable, which removes the largest single
+cost in the whole tool. It also makes the screenshot exactly what was on screen when
+you started selecting.
 
-Why a GUI toolkit at all: the overlay needs pointer grab, text, HiDPI and a translucent
-surface. GTK4 gives all four in ~80 lines. GTK4 costs ~50 ms of startup; the win over
-Spectacle is not there, it is in never stitching.
+**Capture and toolkit start-up overlap.** The capture runs on a worker thread while
+GTK initialises on the main thread; both take about the same time, so the overlay is
+ready in max(capture, GTK init) instead of the sum.
+
+The frozen frame is the *whole output* at native resolution, resampled once to logical
+size for display; the crop keeps native pixels, so a selection on the 200 %-scale TV is
+still 4K in the file.
+
+Why a GUI toolkit at all: the overlay needs pointer grab, text and HiDPI. GTK4 gives
+all three in ~100 lines. Its start-up is now hidden behind the capture.
 
 ## Latency budget
 
@@ -92,20 +100,24 @@ Measured, whole process, on this machine:
 
 | stage | measured |
 | --- | --- |
-| process start → first overlay frame (4 outputs) | 158–180 ms |
-| `CaptureScreen` 4K native + read | 35–42 ms |
-| `CaptureArea` of a 500×350 rectangle | 0–3 ms |
-| `CaptureWorkspace`, 7920×3997 logical | 156 ms |
-| PNG encode, 4K | 5 ms |
-| PNG encode, workspace | 25 ms |
-| region capture after the mouse release | under 5 ms |
-| one 4K output, saved, whole process | 58–64 ms |
-| whole workspace, saved, whole process | 187–198 ms |
+| `CaptureActiveScreen`, 4K native | 34–44 ms |
+| resample + RGB→BGR for display | 5–6 ms |
+| GTK init (runs concurrently with the capture) | ~30 ms |
+| window map and first frame | ~1–2 ms |
+| overlay visible to the user | ~50–80 ms after launch |
+| crop + PNG encode + file write, 500×350 selection | 3 ms |
+| region: launch → overlay → selection → saved | 83 ms |
+| one 4K output, saved (whole process) | 68 ms |
+| whole workspace 7920×3997, saved (whole process) | 199 ms |
+| 500×350 explicit rectangle | 17 ms |
 
-Startup is the largest remaining number, and it is GTK4 rather than KWin: the
-overlay takes ~170 ms to appear where the capture itself takes 0–42 ms. A resident
-mode (`glint serve`, pre-mapped hidden windows re-armed per keypress) is the obvious
-next step and would take the region path to the capture cost alone.
+The floor is KWin's own render of a 4K output: 34–44 ms of the 68 ms `glint screen`
+run and 34–44 ms of the 83 ms region run. Nothing above it is ours to remove; the
+rest is 17 ms of process start, clipboard and encode.
+
+Two measurements made the difference: GSK's Vulkan renderer cost 100–150 ms on first
+frame (cairo: 2 ms), and mapping translucent GTK windows is only possible with that
+renderer. Read the two numbers together and the frozen-frame design follows.
 
 ## Design decisions worth stating
 
@@ -113,16 +125,18 @@ next step and would take the region path to the capture cost alone.
   bytes at paste time; a tool that sets the clipboard and exits stores nothing. glint
   pipes the PNG to `wl-copy`, which forks a holder. This is the same route kshot and
   satty take.
-- **Logical coordinates everywhere in the UI, device pixels only at the capture.** GDK
-  and KWin agree on the global logical layout; `scale` is applied once, at crop time.
+- **Logical coordinates in the UI, device pixels in the file.** The frozen frame is
+  resampled to the output's logical size for display; the selection is mapped back to
+  native pixels once, at crop time, so a 200 %-scale output still saves 4K.
 - **No toolbar before the capture.** Spectacle's mode selector and KWin's own region UI
   both cost a decision before the drag. Region is the default and the keybind; other
   modes are subcommands.
-- **Selections are per-output in this version.** Each output gets its own overlay
-  surface and the drag is clamped to it, so a selection cannot straddle two monitors
-  yet; `glint full` covers the whole workspace in one image. Cross-output selection
-  is on the roadmap, and it will be stitched by us at per-output scale rather than by
-  KWin at the maximum scale.
+- **Selections are per-output.** `CaptureActiveScreen` is the output under the cursor,
+  so a selection cannot straddle two monitors; `glint full` covers the whole workspace
+  in one image. Cross-output selection is on the roadmap and will be stitched per
+  output at its own scale rather than by KWin at the maximum scale.
+- **A sleeping output captures black.** If the active output is in DPMS standby, the
+  frozen frame is black; that is what the compositor renders.
 
 ## Prior art
 
@@ -141,6 +155,8 @@ next step and would take the region path to the capture cost alone.
    text, numbered marker, mosaic. Same overlay window, shrunk to the selection.
 3. Selection across outputs, stitched per output at its own scale.
 4. Window snap while dragging (`org.kde.KWin /KWin queryWindowInfo`).
-5. Pixel magnifier and colour readout, sampled through 64×64 `CaptureArea` probes.
+5. Pixel magnifier and colour readout, straight from the frozen frame.
 6. Pins (always-on-top captured frames) and scrolling capture.
 7. OCR through tesseract, selectable text on the captured frame.
+8. Region capture at logical resolution when the output is scaled, then a native
+   `CaptureArea` of just the selection: 15 ms instead of 40 ms on a 200 % output.

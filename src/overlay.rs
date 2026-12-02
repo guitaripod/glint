@@ -4,15 +4,12 @@ use gtk::prelude::*;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
+#[derive(Clone, Copy)]
 pub struct Selection {
-    pub x: i32,
-    pub y: i32,
+    pub x: u32,
+    pub y: u32,
     pub width: u32,
     pub height: u32,
-    pub monitor: Option<String>,
-    pub scale: i32,
-    pub origin_x: i32,
-    pub origin_y: i32,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -46,12 +43,89 @@ impl Rect {
     }
 }
 
+pub struct Frame {
+    pub surface: cairo::ImageSurface,
+}
+
+pub struct DisplayFrame {
+    pub data: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+    pub stride: i32,
+}
+
+pub struct Prepared {
+    pub connector: String,
+    pub image: crate::kwin::Image,
+    pub display: DisplayFrame,
+}
+
+pub fn prepare(image: crate::kwin::Image) -> Result<Prepared> {
+    let connector = image
+        .screen
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("KWin did not name the output it captured"))?;
+    let display = display_frame(&image);
+    Ok(Prepared {
+        connector,
+        image,
+        display,
+    })
+}
+
+fn display_frame(image: &crate::kwin::Image) -> DisplayFrame {
+    let factor = if image.scale > 0.0 { image.scale } else { 1.0 };
+    let width = (image.width as f64 / factor).round().max(1.0) as u32;
+    let height = (image.height as f64 / factor).round().max(1.0) as u32;
+    let stride = width as usize * 4;
+    let mut data = vec![0u8; stride * height as usize];
+    let step_x = image.width as f64 / width as f64;
+    let step_y = image.height as f64 / height as f64;
+    for y in 0..height as usize {
+        let source_y = ((y as f64 + 0.5) * step_y) as usize;
+        let row = source_y.min(image.height as usize - 1) * image.width as usize;
+        for x in 0..width as usize {
+            let source_x = ((x as f64 + 0.5) * step_x) as usize;
+            let source_x = source_x.min(image.width as usize - 1);
+            let pixel = (row + source_x) * 3;
+            let out = y * stride + x * 4;
+            data[out] = image.rgb[pixel + 2];
+            data[out + 1] = image.rgb[pixel + 1];
+            data[out + 2] = image.rgb[pixel];
+            data[out + 3] = 0xff;
+        }
+    }
+    DisplayFrame {
+        data,
+        width: width as i32,
+        height: height as i32,
+        stride: stride as i32,
+    }
+}
+
+impl Frame {
+    fn from_display(display: DisplayFrame) -> Result<Self> {
+        if std::env::var_os("GLINT_TRACE").is_some() {
+            eprintln!(
+                "glint: display frame {}x{} stride {}",
+                display.width, display.height, display.stride
+            );
+        }
+        let surface = cairo::ImageSurface::create_for_data(
+            display.data,
+            cairo::Format::Rgb24,
+            display.width,
+            display.height,
+            display.stride,
+        )?;
+        Ok(Self { surface })
+    }
+}
+
 struct Screen {
     area: gtk::DrawingArea,
-    origin: (i32, i32),
-    logical_size: (i32, i32),
-    connector: Option<String>,
-    scale: i32,
+    logical: (i32, i32),
+    frame: Frame,
     rect: Cell<Rect>,
     cursor: Cell<(f64, f64)>,
     cursor_seen: Cell<bool>,
@@ -60,49 +134,82 @@ struct Screen {
 struct Shared {
     application: gtk::Application,
     outcome: RefCell<Option<Selection>>,
+    image: RefCell<Option<crate::kwin::Image>>,
     finished: Cell<bool>,
 }
 
-pub fn select(application_id: &str) -> Result<Option<Selection>> {
+pub fn select(
+    application_id: &str,
+    prepared: std::sync::mpsc::Receiver<Result<Prepared>>,
+) -> Result<Option<(Selection, crate::kwin::Image)>> {
     let application = gtk::Application::builder()
         .application_id(application_id)
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
+    crate::trace_stage("application-created");
 
     let shared = Rc::new(Shared {
         application: application.clone(),
         outcome: RefCell::new(None),
+        image: RefCell::new(None),
         finished: Cell::new(false),
     });
 
     let shared_for_activate = shared.clone();
     application.connect_activate(move |application| {
+        let prepared = match prepared.recv() {
+            Ok(Ok(prepared)) => prepared,
+            Ok(Err(error)) => {
+                crate::trace_stage(&format!("capture failed: {error:#}"));
+                application.quit();
+                return;
+            }
+            Err(_) => {
+                application.quit();
+                return;
+            }
+        };
+        crate::trace_stage("frame-built");
         let display = gtk::gdk::Display::default().expect("no display");
         install_styles(&display);
-        for monitor in monitors(&display) {
-            build_screen(application, &shared_for_activate, &monitor);
-        }
+        let Some(monitor) = monitor_for(&display, &prepared.connector) else {
+            application.quit();
+            return;
+        };
+        let Ok(frame) = Frame::from_display(prepared.display) else {
+            application.quit();
+            return;
+        };
+        let shared_for_activate = shared_for_activate.clone();
+        let image = prepared.image;
+        build_screen(application, &shared_for_activate, &monitor, &frame);
+        *shared_for_activate.image.borrow_mut() = Some(image);
     });
 
     let _ = application.run_with_args::<&str>(&[]);
-
     let selection = shared.outcome.borrow_mut().take();
-    Ok(selection)
+    let image = shared.image.borrow_mut().take();
+    Ok(selection.zip(image))
 }
 
-fn monitors(display: &gtk::gdk::Display) -> Vec<gtk::gdk::Monitor> {
+fn monitor_for(display: &gtk::gdk::Display, connector: &str) -> Option<gtk::gdk::Monitor> {
     let model = display.monitors();
-    (0..model.n_items())
+    let monitors: Vec<gtk::gdk::Monitor> = (0..model.n_items())
         .filter_map(|index| model.item(index))
         .filter_map(|object| object.downcast::<gtk::gdk::Monitor>().ok())
-        .collect()
+        .collect();
+    monitors
+        .iter()
+        .find(|monitor| monitor.connector().as_deref() == Some(connector))
+        .or_else(|| monitors.first())
+        .cloned()
 }
 
 fn install_styles(display: &gtk::gdk::Display) {
     let provider = gtk::CssProvider::new();
     provider.load_from_data(
-        "window.glint-overlay { background-color: transparent; }
-         window.glint-overlay drawingarea { background-color: transparent; }",
+        "window.glint-overlay { background-color: #000000; }
+         window.glint-overlay drawingarea { background-color: #000000; }",
     );
     gtk::style_context_add_provider_for_display(
         display,
@@ -111,7 +218,12 @@ fn install_styles(display: &gtk::gdk::Display) {
     );
 }
 
-fn build_screen(application: &gtk::Application, shared: &Rc<Shared>, monitor: &gtk::gdk::Monitor) {
+fn build_screen(
+    application: &gtk::Application,
+    shared: &Rc<Shared>,
+    monitor: &gtk::gdk::Monitor,
+    frame: &Frame,
+) {
     let window = gtk::ApplicationWindow::builder()
         .application(application)
         .decorated(false)
@@ -125,14 +237,15 @@ fn build_screen(application: &gtk::Application, shared: &Rc<Shared>, monitor: &g
     area.set_hexpand(true);
     area.set_vexpand(true);
     window.set_child(Some(&area));
+    crate::trace_stage("window-built");
 
     let geometry = monitor.geometry();
     let screen = Rc::new(Screen {
         area: area.clone(),
-        origin: (geometry.x(), geometry.y()),
-        logical_size: (geometry.width(), geometry.height()),
-        connector: monitor.connector().map(|name| name.to_string()),
-        scale: monitor.scale_factor(),
+        logical: (geometry.width(), geometry.height()),
+        frame: Frame {
+            surface: frame.surface.clone(),
+        },
         rect: Cell::new(Rect::default()),
         cursor: Cell::new((0.0, 0.0)),
         cursor_seen: Cell::new(false),
@@ -146,21 +259,23 @@ fn build_screen(application: &gtk::Application, shared: &Rc<Shared>, monitor: &g
     wire_pointer(&screen, shared);
     wire_keyboard(&window, &screen, shared);
 
-    window.fullscreen_on_monitor(monitor);
     window.set_default_size(geometry.width(), geometry.height());
-    arm_scripted_selection(&screen, shared);
+    arm_scripted_selection(&screen, shared, geometry);
+    window.fullscreen_on_monitor(monitor);
+    crate::trace_stage("before-present");
     window.present();
     window.fullscreen_on_monitor(monitor);
+    crate::trace_stage("presented");
 }
 
-fn arm_scripted_selection(screen: &Rc<Screen>, shared: &Rc<Shared>) {
+fn arm_scripted_selection(
+    screen: &Rc<Screen>,
+    shared: &Rc<Shared>,
+    geometry: gtk::gdk::Rectangle,
+) {
     let Ok(spec) = std::env::var("GLINT_SELECT") else {
         return;
     };
-
-    if shared.finished.get() {
-        return;
-    }
     let mut parts = spec.split(',').filter_map(|part| part.trim().parse::<f64>().ok());
     let (Some(x), Some(y), Some(width), Some(height)) =
         (parts.next(), parts.next(), parts.next(), parts.next())
@@ -168,30 +283,18 @@ fn arm_scripted_selection(screen: &Rc<Screen>, shared: &Rc<Shared>) {
         return;
     };
     let local = Rect {
-        x: x - screen.origin.0 as f64,
-        y: y - screen.origin.1 as f64,
+        x,
+        y,
         width,
         height,
     };
-    let (screen_width, screen_height) = (
-        screen.logical_size.0 as f64,
-        screen.logical_size.1 as f64,
-    );
-    if local.x + local.width <= 0.0
-        || local.y + local.height <= 0.0
-        || local.x >= screen_width
-        || local.y >= screen_height
-    {
+    if local.x >= geometry.width() as f64 || local.y >= geometry.height() as f64 {
         return;
     }
-    let screen = screen.clone();
-    let shared = shared.clone();
     let screen_for_map = screen.clone();
     let shared_for_map = shared.clone();
     screen.area.connect_map(move |_| {
-        trace("scripted selection firing on map");
         screen_for_map.rect.set(local);
-        screen_for_map.area.queue_draw();
         accept(&screen_for_map, &shared_for_map, local);
     });
 }
@@ -287,72 +390,68 @@ fn accept(screen: &Rc<Screen>, shared: &Rc<Shared>, rect: Rect) {
     if shared.finished.replace(true) {
         return;
     }
+    let logical_width = screen.logical.0.max(1) as f64;
+    let logical_height = screen.logical.1.max(1) as f64;
+    let factor_x = screen.frame.surface.width() as f64 / logical_width;
+    let factor_y = screen.frame.surface.height() as f64 / logical_height;
     let selection = Selection {
-        x: screen.origin.0 + rect.x.round() as i32,
-        y: screen.origin.1 + rect.y.round() as i32,
-        width: rect.width.round().max(1.0) as u32,
-        height: rect.height.round().max(1.0) as u32,
-        monitor: screen.connector.clone(),
-        scale: screen.scale,
-        origin_x: screen.origin.0,
-        origin_y: screen.origin.1,
+        x: (rect.x * factor_x).round().max(0.0) as u32,
+        y: (rect.y * factor_y).round().max(0.0) as u32,
+        width: (rect.width * factor_x).round().max(1.0) as u32,
+        height: (rect.height * factor_y).round().max(1.0) as u32,
     };
-
     *shared.outcome.borrow_mut() = Some(selection);
     shared.application.quit();
 }
 
 fn paint(screen: &Screen, context: &cairo::Context, width: i32, height: i32) {
-    trace_first_frame();
+    let started = std::time::Instant::now();
     let width = width as f64;
     let height = height as f64;
 
-    context.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+    if let Err(error) = context.set_source_surface(&screen.frame.surface, 0.0, 0.0) {
+        if std::env::var_os("GLINT_TRACE").is_some() {
+            eprintln!(
+                "glint: set_source_surface failed: {error} (surface {}x{})",
+                screen.frame.surface.width(),
+                screen.frame.surface.height()
+            );
+        }
+    }
     context.paint().ok();
 
     let rect = screen.rect.get();
     if rect.is_usable() {
-        punch_hole(context, rect);
+        dim_outside(context, rect, width, height);
         paint_border(context, rect);
         paint_handles(context, rect);
-        paint_size_label(context, rect, width);
+        paint_size_label(context, rect, width, screen);
     } else {
+        context.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+        context.rectangle(0.0, 0.0, width, height);
+        context.fill().ok();
         if screen.cursor_seen.get() {
             paint_crosshair(context, screen, width, height);
         }
         paint_hint(context, width, height);
     }
-}
-
-fn trace(message: &str) {
     if std::env::var_os("GLINT_TRACE").is_some() {
-        eprintln!("glint: {message}");
+        eprintln!("glint: frame painted in {} µs", started.elapsed().as_micros());
     }
 }
 
-fn trace_first_frame() {
-    if std::env::var_os("GLINT_TRACE").is_none() {
-        return;
-    }
-    if std::sync::atomic::AtomicBool::swap(&FIRST_FRAME, true, std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-    if let Some(start) = crate::PROCESS_START.get() {
-        eprintln!(
-            "glint: first overlay frame after {} ms",
-            start.elapsed().as_millis()
-        );
-    }
-}
-
-static FIRST_FRAME: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn punch_hole(context: &cairo::Context, rect: Rect) {
-    context.save().ok();
-    context.set_operator(cairo::Operator::Clear);
-    context.rectangle(rect.x, rect.y, rect.width, rect.height);
+fn dim_outside(context: &cairo::Context, rect: Rect, width: f64, height: f64) {
+    context.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+    context.rectangle(0.0, 0.0, width, rect.y);
+    context.rectangle(0.0, rect.y + rect.height, width, height - rect.y - rect.height);
+    context.rectangle(0.0, rect.y, rect.x, rect.height);
+    context.rectangle(
+        rect.x + rect.width,
+        rect.y,
+        width - rect.x - rect.width,
+        rect.height,
+    );
     context.fill().ok();
-    context.restore().ok();
 }
 
 fn paint_border(context: &cairo::Context, rect: Rect) {
@@ -395,18 +494,20 @@ fn paint_handles(context: &cairo::Context, rect: Rect) {
     context.restore().ok();
 }
 
-fn paint_size_label(context: &cairo::Context, rect: Rect, width: f64) {
-    let scale_hint = if rect.width > 0.0 {
-        format!("{} × {}", rect.width.round() as i64, rect.height.round() as i64)
+fn paint_size_label(context: &cairo::Context, rect: Rect, width: f64, screen: &Screen) {
+    let factor = screen.frame.surface.width() as f64 / screen.logical.0.max(1) as f64;
+    let text = format!(
+        "{} × {}",
+        (rect.width * factor).round() as i64,
+        (rect.height * factor).round() as i64
+    );
+    let x = rect.x.clamp(6.0, (width - 110.0).max(6.0));
+    let y = if rect.y > 30.0 {
+        rect.y - 26.0
     } else {
-        String::new()
+        rect.y + 8.0
     };
-    if scale_hint.is_empty() {
-        return;
-    }
-    let x = rect.x.clamp(6.0, (width - 96.0).max(6.0));
-    let y = if rect.y > 30.0 { rect.y - 26.0 } else { rect.y + 8.0 };
-    draw_chip(context, &scale_hint, x, y);
+    draw_chip(context, &text, x, y);
 }
 
 fn paint_crosshair(context: &cairo::Context, screen: &Screen, width: f64, height: f64) {
@@ -425,11 +526,7 @@ fn paint_crosshair(context: &cairo::Context, screen: &Screen, width: f64, height
 fn paint_hint(context: &cairo::Context, width: f64, height: f64) {
     let text = "drag to select   ·   Esc to cancel";
     context.save().ok();
-    context.select_font_face(
-        "Inter",
-        cairo::FontSlant::Normal,
-        cairo::FontWeight::Bold,
-    );
+    context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
     context.set_font_size(13.0);
     if let Ok(extents) = context.text_extents(text) {
         let x = (width - extents.width()) / 2.0;
@@ -441,11 +538,7 @@ fn paint_hint(context: &cairo::Context, width: f64, height: f64) {
 
 fn draw_chip(context: &cairo::Context, text: &str, x: f64, y: f64) {
     context.save().ok();
-    context.select_font_face(
-        "Inter",
-        cairo::FontSlant::Normal,
-        cairo::FontWeight::Bold,
-    );
+    context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
     context.set_font_size(13.0);
     if let Ok(extents) = context.text_extents(text) {
         let padding_x = 7.0;
@@ -491,6 +584,38 @@ mod tests {
         assert_eq!(rect.y, 0.0);
         assert_eq!(rect.width, 100.0);
         assert_eq!(rect.height, 50.0);
+    }
+
+    #[test]
+    fn display_frame_swaps_to_bgr_and_pads_the_stride() {
+        let image = crate::kwin::Image {
+            width: 2,
+            height: 1,
+            rgb: vec![10, 20, 30, 40, 50, 60],
+            scale: 1.0,
+            screen: Some("DP-1".to_string()),
+        };
+        let display = super::display_frame(&image);
+        assert_eq!(display.width, 2);
+        assert_eq!(display.height, 1);
+        assert_eq!(display.stride, 8);
+        assert_eq!(&display.data[..4], &[30, 20, 10, 0xff]);
+        assert_eq!(&display.data[4..7], &[60, 50, 40]);
+    }
+
+    #[test]
+    fn frame_surface_sees_the_display_bytes() {
+        let image = crate::kwin::Image {
+            width: 1,
+            height: 1,
+            rgb: vec![10, 20, 30],
+            scale: 1.0,
+            screen: Some("DP-1".to_string()),
+        };
+        let display = super::display_frame(&image);
+        let mut frame = super::Frame::from_display(display).unwrap();
+        let data = frame.surface.data().unwrap();
+        assert_eq!(&data[..3], &[30, 20, 10]);
     }
 
     #[test]

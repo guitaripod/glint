@@ -31,10 +31,22 @@ struct Options {
     verbose: bool,
 }
 
+pub fn trace_stage(stage: &str) {
+    if std::env::var_os("GLINT_TRACE").is_none() {
+        return;
+    }
+    if let Some(start) = PROCESS_START.get() {
+        eprintln!("glint: stage {stage} at {} ms", start.elapsed().as_millis());
+    }
+}
+
 fn main() {
     PROCESS_START.get_or_init(std::time::Instant::now);
     std::env::set_var("GTK_A11Y", "none");
     std::env::set_var("GDK_BACKEND", "wayland");
+    if std::env::var_os("GSK_RENDERER").is_none() {
+        std::env::set_var("GSK_RENDERER", "cairo");
+    }
     let options = match Options::parse(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(error) => {
@@ -61,55 +73,38 @@ fn run(options: Options) -> Result<()> {
 }
 
 fn capture_region(options: Options) -> Result<()> {
-    let Some(selection) = overlay::select(APPLICATION_ID)? else {
+    let started = Instant::now();
+    let cursor = options.cursor;
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let prepared = (|| {
+            let client = Client::connect()?;
+            trace_stage("bus-connected");
+            let image = client.capture(Target::ActiveScreen, true, cursor)?;
+            trace_stage("captured");
+            overlay::prepare(image)
+        })();
+        let _ = sender.send(prepared);
+    });
+
+    let Some((selection, image)) = overlay::select(APPLICATION_ID, receiver)? else {
+        trace_stage("cancelled");
         return Ok(());
     };
-    let client = Client::connect()?;
-    if !client.can_hide_caller_windows() {
-        bail!(
-            "this KWin only offers ScreenShot2 version < 5, which cannot exclude the \
-             selection overlay from the capture"
-        );
-    }
-    let capture_started = Instant::now();
-    let image = capture_selection(&client, &selection, options.cursor)?;
-    deliver(image, &options, capture_started.elapsed())
-}
-
-fn capture_selection(
-    client: &Client,
-    selection: &overlay::Selection,
-    cursor: bool,
-) -> Result<Image> {
-    if selection.scale > 1 {
-        let name = selection
-            .monitor
-            .as_deref()
-            .context("the compositor did not name the monitor under the selection")?;
-        let screen = client.capture(Target::Screen(name), true, cursor)?;
-        let scale = screen.scale.max(1.0);
-        screen.crop(
-            ((selection.x - selection.origin_x) as f64 * scale).round() as u32,
-            ((selection.y - selection.origin_y) as f64 * scale).round() as u32,
-            (selection.width as f64 * scale).round() as u32,
-            (selection.height as f64 * scale).round() as u32,
-        )
-    } else {
-        client.capture(
-            Target::Area {
-                x: selection.x,
-                y: selection.y,
-                width: selection.width,
-                height: selection.height,
-            },
-            false,
-            cursor,
-        )
-    }
+    trace_stage("selected");
+    let cropped = image.crop(
+        selection.x,
+        selection.y,
+        selection.width,
+        selection.height,
+    )?;
+    deliver(cropped, &options, started.elapsed())
 }
 
 fn capture_preset(options: Options, target: Target<'_>, native: bool) -> Result<()> {
+    trace_stage("preset-enter");
     let client = Client::connect()?;
+    trace_stage("bus-connected");
     let capture_started = Instant::now();
     let image = client.capture(target, native, options.cursor)?;
     deliver(image, &options, capture_started.elapsed())
@@ -119,6 +114,7 @@ fn deliver(image: Image, options: &Options, capture: std::time::Duration) -> Res
     let encode_started = Instant::now();
     let png = pipeline::encode_png(&image)?;
     let encode = encode_started.elapsed();
+    trace_stage("encoded");
 
     if options.print {
         pipeline::write_stdout(&png)?;
@@ -129,10 +125,12 @@ fn deliver(image: Image, options: &Options, capture: std::time::Duration) -> Res
         let path = options.output.clone().unwrap_or_else(pipeline::default_path);
         pipeline::save(&png, &path)?;
         saved_path = Some(path);
+        trace_stage("saved");
     }
 
     if options.copy {
         pipeline::copy_to_clipboard(&png)?;
+        trace_stage("clipboard");
     }
 
     if options.verbose {
