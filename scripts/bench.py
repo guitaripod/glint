@@ -30,7 +30,8 @@ STAGE_PATTERN = re.compile(
 )
 RSS_POLL_SECONDS = 0.002
 REGION_RUNS = 3
-REGION_TIMEOUT_SECONDS = 5.0
+REGION_TIMEOUT_SECONDS = 15.0
+PRESET_TIMEOUT_SECONDS = 30.0
 TERMINATE_TIMEOUT_SECONDS = 2.0
 AREA_RECT = "0,0,500,350"
 REGION_RECT = "400,300,500,350"
@@ -46,7 +47,7 @@ MODE_METRICS = {
     "area": ("wall_ms", "peak_rss_mb", "captured_ms", "encoded_ms"),
     "screen": ("wall_ms", "peak_rss_mb", "captured_ms", "encoded_ms"),
     "full": ("wall_ms", "peak_rss_mb", "captured_ms", "encoded_ms"),
-    "region": ("wall_ms", "peak_rss_mb", "captured_ms", "presented_ms"),
+    "region": ("wall_ms", "peak_rss_mb", "captured_ms", "encoded_ms", "presented_ms"),
 }
 TABLE_METRICS = (
     ("wall_ms", "Wall ms"),
@@ -160,8 +161,7 @@ def preset_command(binary, mode, out_path):
     ]
 
 
-def run_preset(binary, mode, kind, index, out_path, environment):
-    command = preset_command(binary, mode, out_path)
+def run_command(command, mode, kind, index, environment, timeout, required_stages):
     process = subprocess.Popen(
         command,
         stdout=subprocess.DEVNULL,
@@ -173,7 +173,10 @@ def run_preset(binary, mode, kind, index, out_path, environment):
     reader = TraceReader(process.stderr)
     reader.start()
     started = time.monotonic()
+    deadline = started + timeout
     peak = None
+    failure = None
+    returncode = None
     while True:
         value = read_peak_rss_mb(process.pid)
         if value is not None and (peak is None or value > peak):
@@ -181,15 +184,18 @@ def run_preset(binary, mode, kind, index, out_path, environment):
         returncode = process.poll()
         if returncode is not None:
             break
+        if time.monotonic() >= deadline:
+            failure = f"timeout after {timeout:.1f} s"
+            stop_process(process, force=True)
+            returncode = process.returncode
+            break
         time.sleep(RSS_POLL_SECONDS)
-    process.wait()
     wall_ms = (time.monotonic() - started) * 1000.0
     reader.join(timeout=2.0)
     stages = reader.snapshot_stages()
-    failure = None
-    if returncode != 0:
+    if failure is None and returncode != 0:
         failure = f"exit {returncode}: {stderr_tail(reader)}"
-    missing = [stage for stage in PRESET_REQUIRED_STAGES if stage not in stages]
+    missing = [stage for stage in required_stages if stage not in stages]
     if missing:
         reason = f"missing stage line(s): {', '.join(missing)}"
         failure = f"{failure}; {reason}" if failure else reason
@@ -203,67 +209,42 @@ def run_preset(binary, mode, kind, index, out_path, environment):
         failure=failure,
     )
     if failure:
-        raise BenchError(
-            f"{mode} {kind} run {index} failed ({failure})"
-        )
+        raise BenchError(f"{mode} {kind} run {index} failed ({failure})")
     return sample
 
 
-def run_region(binary, kind, index, environment):
+def run_preset(binary, mode, kind, index, out_path, environment):
+    return run_command(
+        preset_command(binary, mode, out_path),
+        mode,
+        kind,
+        index,
+        environment,
+        PRESET_TIMEOUT_SECONDS,
+        PRESET_REQUIRED_STAGES,
+    )
+
+
+def run_region(binary, kind, index, out_path, environment):
     region_environment = environment.copy()
     region_environment["GLINT_SELECT"] = REGION_RECT
+    region_environment["GLINT_AUTOCONFIRM"] = "1"
     command = [
         str(binary),
         "region",
+        "-o",
+        str(out_path),
         "--no-copy",
-        "--no-save",
         "--no-notify",
     ]
-    process = subprocess.Popen(
+    return run_command(
         command,
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.PIPE,
-        text=True,
-        bufsize=1,
-        env=region_environment,
-    )
-    reader = TraceReader(process.stderr)
-    reader.start()
-    started = time.monotonic()
-    deadline = started + REGION_TIMEOUT_SECONDS
-    peak = None
-    failure = None
-    while True:
-        value = read_peak_rss_mb(process.pid)
-        if value is not None and (peak is None or value > peak):
-            peak = value
-        if reader.presented.is_set():
-            wall_ms = (time.monotonic() - started) * 1000.0
-            break
-        returncode = process.poll()
-        if returncode is not None:
-            wall_ms = (time.monotonic() - started) * 1000.0
-            failure = f"exit {returncode} before presented: {stderr_tail(reader)}"
-            break
-        now = time.monotonic()
-        if now >= deadline:
-            wall_ms = (now - started) * 1000.0
-            failure = f"timeout after {REGION_TIMEOUT_SECONDS:.1f} s waiting for presented"
-            break
-        time.sleep(RSS_POLL_SECONDS)
-    stop_process(process, force=failure is not None)
-    reader.join(timeout=2.0)
-    stages = reader.snapshot_stages()
-    if failure is None and "presented" not in stages:
-        failure = "missing stage line: presented"
-    return Sample(
-        mode="region",
-        kind=kind,
-        index=index,
-        wall_ms=wall_ms,
-        peak_rss_mb=peak,
-        stages=stages,
-        failure=failure,
+        "region",
+        kind,
+        index,
+        region_environment,
+        REGION_TIMEOUT_SECONDS,
+        PRESET_REQUIRED_STAGES + ("presented",),
     )
 
 
@@ -557,7 +538,7 @@ def execute(args):
             file=sys.stderr,
         )
         for warmup_index in range(args.warmup):
-            sample = run_region(binary, "warmup", warmup_index, environment)
+            sample = run_region(binary, "warmup", warmup_index, image_path, environment)
             samples.append(sample)
             if sample.failure:
                 print(
@@ -565,7 +546,7 @@ def execute(args):
                     file=sys.stderr,
                 )
         for run_index in range(1, REGION_RUNS + 1):
-            sample = run_region(binary, "measured", run_index, environment)
+            sample = run_region(binary, "measured", run_index, image_path, environment)
             samples.append(sample)
             if sample.failure:
                 print(
