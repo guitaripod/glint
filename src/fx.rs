@@ -96,6 +96,69 @@ pub fn blur(
     })
 }
 
+/// Blurs the whole image on a `divisor`× downscaled copy, cheap enough to paint behind a live preview.
+pub fn blur_frame(image: &Image, radius_native: f64, divisor: u32) -> Option<Image> {
+    if divisor == 0 {
+        return None;
+    }
+    let width = image.width.div_ceil(divisor) as usize;
+    let height = image.height.div_ceil(divisor) as usize;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let divisor = divisor as usize;
+    let count = width * height;
+    let mut red = vec![0f32; count];
+    let mut green = vec![0f32; count];
+    let mut blue = vec![0f32; count];
+    for row in 0..height {
+        let first_row = row * divisor;
+        let last_row = (first_row + divisor).min(image.height as usize);
+        for column in 0..width {
+            let first_column = column * divisor;
+            let last_column = (first_column + divisor).min(image.width as usize);
+            let index = row * width + column;
+            let (mut r, mut g, mut b) = (0u32, 0u32, 0u32);
+            for source_row in first_row..last_row {
+                let start = (source_row * image.width as usize + first_column) * 3;
+                for pixel in image.rgb[start..start + (last_column - first_column) * 3]
+                    .chunks_exact(3)
+                {
+                    r += pixel[0] as u32;
+                    g += pixel[1] as u32;
+                    b += pixel[2] as u32;
+                }
+            }
+            let weight = ((last_row - first_row) * (last_column - first_column)) as f32;
+            red[index] = r as f32 / weight;
+            green[index] = g as f32 / weight;
+            blue[index] = b as f32 / weight;
+        }
+    }
+
+    let radius = ((radius_native / divisor as f64).round() as usize).max(1);
+    for channel in [&mut red, &mut green, &mut blue] {
+        for _ in 0..3 {
+            box_blur_horizontal(channel, width, height, radius);
+            box_blur_vertical(channel, width, height, radius);
+        }
+    }
+
+    let mut rgb = vec![0u8; count * 3];
+    for (index, out) in rgb.chunks_exact_mut(3).enumerate() {
+        out[0] = red[index].clamp(0.0, 255.0).round() as u8;
+        out[1] = green[index].clamp(0.0, 255.0).round() as u8;
+        out[2] = blue[index].clamp(0.0, 255.0).round() as u8;
+    }
+    Some(Image {
+        width: width as u32,
+        height: height as u32,
+        rgb,
+        scale: image.scale,
+        screen: image.screen.clone(),
+    })
+}
+
 pub fn mosaic(
     image: &Image,
     factor: f64,
@@ -227,6 +290,24 @@ mod tests {
         }
     }
 
+
+    fn wide_checker() -> Image {
+        let mut rgb = Vec::new();
+        for y in 0..64u32 {
+            for x in 0..64u32 {
+                let value = if (x / 4 + y / 4) % 2 == 0 { 20 } else { 230 };
+                rgb.extend_from_slice(&[value, value, value]);
+            }
+        }
+        Image {
+            width: 64,
+            height: 64,
+            rgb,
+            scale: 2.0,
+            screen: None,
+        }
+    }
+
     fn gradient() -> Image {
         let mut rgb = Vec::new();
         for _ in 0..32u32 {
@@ -279,5 +360,18 @@ mod tests {
         assert!(surface_of(&source, 3, 1, 2, 1).is_none());
         assert!(surface_of(&source, 0, 0, 0, 3).is_none());
     }
-}
 
+    #[test]
+    fn blur_frame_blurs_a_downscaled_copy() {
+        let source = wide_checker();
+        let blurred = blur_frame(&source, 24.0, 4).unwrap();
+        assert_eq!((blurred.width, blurred.height), (16, 16));
+        assert_eq!(blurred.scale, source.scale);
+        assert!(spread(&blurred) < spread(&source));
+    }
+
+    #[test]
+    fn blur_frame_rejects_a_zero_divisor() {
+        assert!(blur_frame(&wide_checker(), 24.0, 0).is_none());
+    }
+}

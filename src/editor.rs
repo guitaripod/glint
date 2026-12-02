@@ -27,11 +27,14 @@ pub enum Tool {
     Marker,
     Blur,
     Mosaic,
+    Focus,
+    Spotlight,
 }
 
 pub const STROKE_LEVELS: [f64; 8] = [1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0];
 pub const BLUR_LEVELS: [f64; 6] = [4.0, 8.0, 14.0, 22.0, 34.0, 50.0];
 pub const MOSAIC_LEVELS: [f64; 5] = [6.0, 10.0, 14.0, 20.0, 28.0];
+pub const SPOTLIGHT_LEVELS: [f64; 5] = [30.0, 45.0, 60.0, 75.0, 90.0];
 
 impl Tool {
     pub fn index(self) -> usize {
@@ -40,29 +43,39 @@ impl Tool {
 
     pub fn levels(self) -> &'static [f64] {
         match self {
-            Tool::Blur => &BLUR_LEVELS,
+            Tool::Blur | Tool::Focus => &BLUR_LEVELS,
             Tool::Mosaic => &MOSAIC_LEVELS,
+            Tool::Spotlight => &SPOTLIGHT_LEVELS,
             _ => &STROKE_LEVELS,
         }
     }
 
     pub fn default_level(self) -> usize {
         match self {
-            Tool::Blur => 3,
+            Tool::Blur | Tool::Focus => 3,
             Tool::Mosaic => 1,
+            Tool::Spotlight => 2,
             _ => 3,
         }
     }
 
     pub fn parameter(self) -> &'static str {
         match self {
-            Tool::Blur => "strength",
+            Tool::Blur | Tool::Focus => "strength",
             Tool::Mosaic => "block",
+            Tool::Spotlight => "dim",
             _ => "thickness",
         }
     }
 
-    pub const ALL: [Tool; 9] = [
+    pub fn unit(self) -> &'static str {
+        match self {
+            Tool::Spotlight => "%",
+            _ => "px",
+        }
+    }
+
+    pub const ALL: [Tool; 11] = [
         Tool::Arrow,
         Tool::Rect,
         Tool::Ellipse,
@@ -72,6 +85,8 @@ impl Tool {
         Tool::Marker,
         Tool::Blur,
         Tool::Mosaic,
+        Tool::Focus,
+        Tool::Spotlight,
     ];
 }
 
@@ -137,6 +152,17 @@ pub enum Shape {
         to: (f64, f64),
         patch: Option<Rc<cairo::ImageSurface>>,
     },
+    Focus {
+        from: (f64, f64),
+        to: (f64, f64),
+        frame: (f64, f64),
+        patch: Option<Rc<cairo::ImageSurface>>,
+    },
+    Spotlight {
+        from: (f64, f64),
+        to: (f64, f64),
+        alpha: f64,
+    },
 }
 
 #[derive(Clone)]
@@ -149,7 +175,7 @@ pub struct Annotation {
 pub struct State {
     pub tool: Tool,
     pub color: usize,
-    pub levels: [usize; 9],
+    pub levels: [usize; 11],
     pub filled: bool,
     pub shapes: Vec<Annotation>,
     pub redo: Vec<Annotation>,
@@ -163,17 +189,7 @@ impl State {
         Self {
             tool: Tool::Arrow,
             color: 0,
-            levels: [
-                Tool::Arrow.default_level(),
-                Tool::Rect.default_level(),
-                Tool::Ellipse.default_level(),
-                Tool::Pen.default_level(),
-                Tool::Highlighter.default_level(),
-                Tool::Text.default_level(),
-                Tool::Marker.default_level(),
-                Tool::Blur.default_level(),
-                Tool::Mosaic.default_level(),
-            ],
+            levels: std::array::from_fn(|index| Tool::ALL[index].default_level()),
             filled: false,
             shapes: Vec::new(),
             redo: Vec::new(),
@@ -340,9 +356,10 @@ pub fn tooltip(
         Action::Tool(tool) => {
             let value = state.size(tool);
             format!(
-                "{} {} px · {}/{}",
+                "{} {} {} · {}/{}",
                 tool.parameter(),
                 value.round(),
+                tool.unit(),
                 state.level(tool) + 1,
                 tool.levels().len()
             )
@@ -351,9 +368,10 @@ pub fn tooltip(
             let tool = state.tool;
             let value = state.size(tool);
             format!(
-                "{} {} px · {}/{}",
+                "{} {} {} · {}/{}",
                 tool.parameter(),
                 value.round(),
+                tool.unit(),
                 state.level(tool) + 1,
                 tool.levels().len()
             )
@@ -393,6 +411,8 @@ fn label(action: Action) -> (&'static str, &'static str) {
         Action::Tool(Tool::Marker) => ("Numbered marker", "N"),
         Action::Tool(Tool::Blur) => ("Gaussian blur", "B"),
         Action::Tool(Tool::Mosaic) => ("Mosaic", "M"),
+        Action::Tool(Tool::Focus) => ("Focus", "O"),
+        Action::Tool(Tool::Spotlight) => ("Spotlight", "V"),
         Action::Color(0) => ("Red", ""),
         Action::Color(1) => ("Orange", ""),
         Action::Color(2) => ("Yellow", ""),
@@ -529,11 +549,12 @@ fn paint_action(context: &cairo::Context, hit: &Hit, state: &State) {
         }
         Action::Level => {
             let value = format!("{}", state.size(state.tool).round());
+            let unit = state.tool.unit();
             context.set_font_size(14.5);
             context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
             let value_width = context.text_extents(&value).map(|e| e.x_advance()).unwrap_or(0.0);
             context.set_font_size(9.5);
-            let unit_width = context.text_extents("px").map(|e| e.x_advance()).unwrap_or(0.0);
+            let unit_width = context.text_extents(unit).map(|e| e.x_advance()).unwrap_or(0.0);
             let total = value_width + unit_width + 2.0;
             context.set_source_rgba(0.94, 0.95, 0.97, 0.92);
             context.set_font_size(14.5);
@@ -542,7 +563,7 @@ fn paint_action(context: &cairo::Context, hit: &Hit, state: &State) {
             context.set_source_rgba(0.62, 0.64, 0.70, 0.9);
             context.set_font_size(9.5);
             context.move_to(cx - total / 2.0 + value_width + 2.0, cy + 5.0);
-            context.show_text("px").ok();
+            context.show_text(unit).ok();
         }
         Action::Fill => {
             context.rectangle(cx - 9.0, cy - 9.0, 18.0, 18.0);
@@ -714,6 +735,37 @@ fn paint_tool(context: &cairo::Context, tool: Tool, cx: f64, cy: f64, state: &St
                 }
             }
         }
+        Tool::Focus => {
+            context.set_source_rgba(0.94, 0.95, 0.97, if active { 1.0 } else { 0.86 });
+            context.set_line_width(1.8);
+            rounded(context, cx - 6.0, cy - 4.5, 12.0, 9.0, 2.4);
+            context.stroke().ok();
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.45);
+            context.set_line_width(1.4);
+            for (side_x, side_y) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let x = cx + side_x * 9.5;
+                let y = cy + side_y * 8.5;
+                context.move_to(x - side_x * 3.0, y);
+                context.line_to(x, y);
+                context.line_to(x, y - side_y * 3.0);
+            }
+            context.stroke().ok();
+        }
+        Tool::Spotlight => {
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.40);
+            context.set_line_width(1.7);
+            context.arc(cx, cy, 7.0, 0.0, std::f64::consts::TAU);
+            context.stroke().ok();
+            for step in 0..4 {
+                let angle = step as f64 * std::f64::consts::FRAC_PI_2;
+                context.move_to(cx + 9.4 * angle.cos(), cy + 9.4 * angle.sin());
+                context.line_to(cx + 12.0 * angle.cos(), cy + 12.0 * angle.sin());
+            }
+            context.stroke().ok();
+            context.set_source_rgba(0.94, 0.95, 0.97, if active { 1.0 } else { 0.9 });
+            context.arc(cx, cy, 3.4, 0.0, std::f64::consts::TAU);
+            context.fill().ok();
+        }
     }
 }
 
@@ -874,8 +926,56 @@ fn paint_annotation(context: &cairo::Context, annotation: &Annotation) {
                 }
             }
         }
+        Shape::Focus {
+            from,
+            to,
+            frame,
+            patch,
+        } => {
+            let (x, y, w, h) = rect_of(*from, *to);
+            match patch {
+                Some(surface) => {
+                    context.save().ok();
+                    context.set_fill_rule(cairo::FillRule::EvenOdd);
+                    context.rectangle(0.0, 0.0, frame.0, frame.1);
+                    let radius = 14.0_f64.min(w / 2.0).min(h / 2.0);
+                    rounded(context, x, y, w, h, radius);
+                    context.clip();
+                    context.scale(
+                        frame.0 / surface.width() as f64,
+                        frame.1 / surface.height() as f64,
+                    );
+                    context.set_source_surface(&**surface, 0.0, 0.0).ok();
+                    let source = context.source();
+                    source.set_filter(cairo::Filter::Good);
+                    source.set_extend(cairo::Extend::Pad);
+                    context.paint().ok();
+                    context.restore().ok();
+                }
+                None => paint_outside(context, x, y, w, h, 0.35),
+            }
+        }
+        Shape::Spotlight { from, to, alpha } => {
+            let (x, y, w, h) = rect_of(*from, *to);
+            paint_outside(context, x, y, w, h, *alpha);
+        }
     }
     context.restore().ok();
+}
+
+/// Fills the four bands around a hole, bounded by whatever clip the caller has in place.
+fn paint_outside(context: &cairo::Context, x: f64, y: f64, width: f64, height: f64, alpha: f64) {
+    const REACH: f64 = 100_000.0;
+    let left = x - REACH;
+    let top = y - REACH;
+    let right = x + width + REACH;
+    let bottom = y + height + REACH;
+    context.set_source_rgba(0.0, 0.0, 0.0, alpha);
+    context.rectangle(left, top, right - left, y - top);
+    context.rectangle(left, y + height, right - left, bottom - (y + height));
+    context.rectangle(left, y, x - left, height);
+    context.rectangle(x + width, y, right - (x + width), height);
+    context.fill().ok();
 }
 
 fn rect_of(from: (f64, f64), to: (f64, f64)) -> (f64, f64, f64, f64) {
@@ -926,6 +1026,17 @@ pub fn start_shape(tool: Tool, at: (f64, f64), state: &mut State) -> Option<Anno
             to: at,
             patch: None,
         },
+        Tool::Focus => Shape::Focus {
+            from: at,
+            to: at,
+            frame: (0.0, 0.0),
+            patch: None,
+        },
+        Tool::Spotlight => Shape::Spotlight {
+            from: at,
+            to: at,
+            alpha: state.size(tool) / 100.0,
+        },
         Tool::Marker => {
             state.markers += 1;
             state.commit(Annotation {
@@ -957,12 +1068,19 @@ pub fn update_shape(annotation: &mut Annotation, to: (f64, f64)) {
         Shape::Ellipse { to: end, .. } => *end = to,
         Shape::Blur { to: end, .. } => *end = to,
         Shape::Mosaic { to: end, .. } => *end = to,
+        Shape::Focus { to: end, .. } => *end = to,
+        Shape::Spotlight { to: end, .. } => *end = to,
         Shape::Stroke { points, .. } => points.push(to),
         _ => {}
     }
 }
 
-pub fn resolve_effect(annotation: &mut Annotation, image: &crate::kwin::Image, factor: f64) {
+pub fn resolve_effect(
+    annotation: &mut Annotation,
+    image: &crate::kwin::Image,
+    factor: f64,
+    cache: &mut std::collections::HashMap<u32, Rc<cairo::ImageSurface>>,
+) {
     match &mut annotation.shape {
         Shape::Blur { from, to, patch } if patch.is_none() => {
             if let Some(result) = crate::fx::blur(image, factor, *from, *to, annotation.width) {
@@ -972,6 +1090,24 @@ pub fn resolve_effect(annotation: &mut Annotation, image: &crate::kwin::Image, f
         Shape::Mosaic { from, to, patch } if patch.is_none() => {
             if let Some(result) = crate::fx::mosaic(image, factor, *from, *to, annotation.width) {
                 *patch = crate::fx::surface(&result).map(Rc::new);
+            }
+        }
+        Shape::Focus { frame, patch, .. } => {
+            *frame = (image.width as f64 / factor, image.height as f64 / factor);
+            if patch.is_none() {
+                let strength = annotation.width.round().max(0.0) as u32;
+                *patch = match cache.get(&strength) {
+                    Some(surface) => Some(surface.clone()),
+                    None => {
+                        let built = crate::fx::blur_frame(image, annotation.width * factor, 4)
+                            .and_then(|result| crate::fx::surface(&result))
+                            .map(Rc::new);
+                        if let Some(surface) = built.as_ref() {
+                            cache.insert(strength, surface.clone());
+                        }
+                        built
+                    }
+                };
             }
         }
         _ => {}
@@ -985,7 +1121,10 @@ pub fn finish_shape(annotation: Annotation) -> Option<Annotation> {
                 return None;
             }
         }
-        Shape::Blur { from, to, .. } | Shape::Mosaic { from, to, .. } => {
+        Shape::Blur { from, to, .. }
+        | Shape::Mosaic { from, to, .. }
+        | Shape::Focus { from, to, .. }
+        | Shape::Spotlight { from, to, .. } => {
             if (from.0 - to.0).abs() < 6.0 && (from.1 - to.1).abs() < 6.0 {
                 return None;
             }
@@ -1003,6 +1142,8 @@ pub fn finish_shape(annotation: Annotation) -> Option<Annotation> {
 #[cfg(test)]
 mod tests {
     use super::{State, Tool};
+    use gtk::cairo;
+    use std::rc::Rc;
 
     #[test]
     fn size_levels_step_and_clamp() {
@@ -1049,4 +1190,129 @@ mod tests {
         assert!(!state.can_undo());
         assert!(state.can_redo());
     }
+
+    fn solid(width: i32, height: i32, color: (f64, f64, f64)) -> Rc<cairo::ImageSurface> {
+        let surface = cairo::ImageSurface::create(cairo::Format::Rgb24, width, height).unwrap();
+        {
+            let context = cairo::Context::new(&surface).unwrap();
+            context.set_source_rgb(color.0, color.1, color.2);
+            context.paint().unwrap();
+        }
+        Rc::new(surface)
+    }
+
+    fn white_target() -> cairo::ImageSurface {
+        let target = cairo::ImageSurface::create(cairo::Format::Rgb24, 64, 64).unwrap();
+        {
+            let context = cairo::Context::new(&target).unwrap();
+            context.set_source_rgb(1.0, 1.0, 1.0);
+            context.paint().unwrap();
+        }
+        target
+    }
+
+    fn pixel(surface: &mut cairo::ImageSurface, x: usize, y: usize) -> (u8, u8, u8) {
+        surface.flush();
+        let stride = surface.stride() as usize;
+        let data = surface.data().unwrap();
+        let index = y * stride + x * 4;
+        (data[index + 2], data[index + 1], data[index])
+    }
+
+    fn focus_annotation(width: f64) -> super::Annotation {
+        super::Annotation {
+            shape: super::Shape::Focus {
+                from: (8.0, 8.0),
+                to: (24.0, 24.0),
+                frame: (0.0, 0.0),
+                patch: None,
+            },
+            color: 0,
+            width,
+        }
+    }
+
+    #[test]
+    fn focus_keeps_the_hole_sharp_and_paints_the_patch_outside() {
+        let mut target = white_target();
+        {
+            let context = cairo::Context::new(&target).unwrap();
+            super::paint_annotation(
+                &context,
+                &super::Annotation {
+                    shape: super::Shape::Focus {
+                        from: (16.0, 16.0),
+                        to: (48.0, 48.0),
+                        frame: (64.0, 64.0),
+                        patch: Some(solid(8, 8, (0.8, 0.15, 0.15))),
+                    },
+                    color: 0,
+                    width: 22.0,
+                },
+            );
+        }
+        assert_eq!(pixel(&mut target, 32, 32), (255, 255, 255));
+        let (r, g, b) = pixel(&mut target, 2, 2);
+        assert!(r > 180 && g < 80 && b < 80, "corner was ({r}, {g}, {b})");
+    }
+
+    #[test]
+    fn focus_shapes_at_one_strength_share_a_cached_blur() {
+        let image = crate::kwin::Image {
+            width: 32,
+            height: 32,
+            rgb: vec![140u8; 32 * 32 * 3],
+            scale: 1.0,
+            screen: None,
+        };
+        let mut cache = std::collections::HashMap::new();
+        let mut first = focus_annotation(22.0);
+        let mut second = focus_annotation(22.0);
+        super::resolve_effect(&mut first, &image, 1.0, &mut cache);
+        super::resolve_effect(&mut second, &image, 1.0, &mut cache);
+        assert_eq!(cache.len(), 1);
+        match (&first.shape, &second.shape) {
+            (
+                super::Shape::Focus {
+                    patch: Some(one),
+                    frame: one_frame,
+                    ..
+                },
+                super::Shape::Focus {
+                    patch: Some(two),
+                    frame: two_frame,
+                    ..
+                },
+            ) => {
+                assert!(Rc::ptr_eq(one, two));
+                assert_eq!(*one_frame, (32.0, 32.0));
+                assert_eq!(*two_frame, (32.0, 32.0));
+            }
+            _ => panic!("both focus shapes should carry a patch"),
+        }
+    }
+
+    #[test]
+    fn spotlight_darkens_outside_and_leaves_the_centre() {
+        let mut target = white_target();
+        {
+            let context = cairo::Context::new(&target).unwrap();
+            super::paint_annotation(
+                &context,
+                &super::Annotation {
+                    shape: super::Shape::Spotlight {
+                        from: (16.0, 16.0),
+                        to: (48.0, 48.0),
+                        alpha: 0.6,
+                    },
+                    color: 0,
+                    width: 60.0,
+                },
+            );
+        }
+        assert_eq!(pixel(&mut target, 32, 32), (255, 255, 255));
+        let (r, g, b) = pixel(&mut target, 2, 2);
+        assert!(r < 130 && r > 80 && g == r && b == r, "corner was ({r}, {g}, {b})");
+    }
 }
+

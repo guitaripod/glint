@@ -2,9 +2,12 @@ use anyhow::Result;
 use gtk::cairo;
 use gtk::prelude::*;
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::editor::{self, Action, State, Tool};
+
+type Outcome = Rc<RefCell<Option<Result<Option<(Image, bool, bool)>>>>>;
 use crate::kwin::Image;
 
 #[derive(Clone, Copy, Default, PartialEq)]
@@ -165,6 +168,7 @@ struct Session {
     cursor: RefCell<(f64, f64)>,
     cursor_seen: RefCell<bool>,
     state: RefCell<State>,
+    effects: RefCell<HashMap<u32, Rc<cairo::ImageSurface>>>,
     hits: RefCell<Vec<editor::Hit>>,
     bar: RefCell<(f64, f64)>,
     drag: RefCell<Drag>,
@@ -187,7 +191,7 @@ pub fn run(
         .build();
     crate::trace_stage("application-created");
 
-    let outcome: Rc<RefCell<Option<Result<Option<(Image, bool, bool)>>>>> = Rc::new(RefCell::new(None));
+    let outcome: Outcome = Rc::new(RefCell::new(None));
     let application_for_activate = application.clone();
     let outcome_for_activate = outcome.clone();
     let prepared = RefCell::new(Some(prepared));
@@ -245,6 +249,7 @@ pub fn run(
             cursor: RefCell::new((0.0, 0.0)),
             cursor_seen: RefCell::new(false),
             state: RefCell::new(State::new()),
+            effects: RefCell::new(HashMap::new()),
             hits: RefCell::new(Vec::new()),
             bar: RefCell::new((0.0, 0.0)),
             drag: RefCell::new(Drag::None),
@@ -258,7 +263,7 @@ pub fn run(
         });
 
         build_window(&session, &outcome_for_activate);
-        present(&session);
+        present(&session, &outcome_for_activate);
     });
 
     let _ = application.run_with_args::<&str>(&[]);
@@ -292,7 +297,7 @@ fn monitor_for(display: &gtk::gdk::Display, connector: &str) -> Option<gtk::gdk:
         .cloned()
 }
 
-fn build_window(session: &Rc<Session>, outcome: &Rc<RefCell<Option<Result<Option<(Image, bool, bool)>>>>>) {
+fn build_window(session: &Rc<Session>, outcome: &Outcome) {
     session.window.add_css_class("glint-overlay");
     session.window.set_title(Some("glint"));
     session.area.set_hexpand(true);
@@ -346,7 +351,7 @@ fn start_animation(session: &Rc<Session>) {
     });
 }
 
-fn present(session: &Rc<Session>) {
+fn present(session: &Rc<Session>, outcome: &Outcome) {
     let geometry = session.monitor.geometry();
     session.window.set_cursor_from_name(Some("crosshair"));
     session
@@ -358,6 +363,13 @@ fn present(session: &Rc<Session>) {
     session.window.present();
     session.window.fullscreen_on_monitor(&session.monitor);
     crate::trace_stage("presented");
+    if std::env::var_os("GLINT_AUTOCONFIRM").is_some() {
+        let session = session.clone();
+        let outcome = outcome.clone();
+        gtk::glib::timeout_add_local_once(std::time::Duration::ZERO, move || {
+            finish(&session, &outcome, Intent::Save);
+        });
+    }
 }
 
 fn arm_scripted_selection(session: &Rc<Session>) {
@@ -383,7 +395,7 @@ fn arm_scripted_selection(session: &Rc<Session>) {
     });
 }
 
-fn wire_pointer(session: &Rc<Session>, outcome: &Rc<RefCell<Option<Result<Option<(Image, bool, bool)>>>>>) {
+fn wire_pointer(session: &Rc<Session>, outcome: &Outcome) {
     let motion = gtk::EventControllerMotion::new();
     let session_for_motion = session.clone();
     motion.connect_motion(move |_, x, y| {
@@ -546,7 +558,12 @@ fn commit(session: &Rc<Session>, mut annotation: editor::Annotation) {
     let factor = *session.factor.borrow();
     let image_ref = session.image.borrow();
     if let Some(image) = image_ref.as_ref() {
-        editor::resolve_effect(&mut annotation, image, factor);
+        editor::resolve_effect(
+            &mut annotation,
+            image,
+            factor,
+            &mut session.effects.borrow_mut(),
+        );
     }
     drop(image_ref);
     session.state.borrow_mut().commit(annotation);
@@ -632,7 +649,7 @@ fn update_cursor(session: &Session, x: f64, y: f64) {
     }
 }
 
-fn wire_keyboard(session: &Rc<Session>, outcome: &Rc<RefCell<Option<Result<Option<(Image, bool, bool)>>>>>) {
+fn wire_keyboard(session: &Rc<Session>, outcome: &Outcome) {
     let keys = gtk::EventControllerKey::new();
     let session_for_keys = session.clone();
     let outcome_for_keys = outcome.clone();
@@ -644,7 +661,7 @@ fn wire_keyboard(session: &Rc<Session>, outcome: &Rc<RefCell<Option<Result<Optio
 
 fn handle_key(
     session: &Rc<Session>,
-    outcome: &Rc<RefCell<Option<Result<Option<(Image, bool, bool)>>>>>,
+    outcome: &Outcome,
     key: gtk::gdk::Key,
     modifiers: gtk::gdk::ModifierType,
 ) -> gtk::glib::Propagation {
@@ -727,6 +744,8 @@ fn handle_key(
                 gtk::gdk::Key::n => Some(Tool::Marker),
                 gtk::gdk::Key::b => Some(Tool::Blur),
                 gtk::gdk::Key::m => Some(Tool::Mosaic),
+                gtk::gdk::Key::o => Some(Tool::Focus),
+                gtk::gdk::Key::v => Some(Tool::Spotlight),
                 _ => None,
             };
             if let Some(tool) = tool {
@@ -774,7 +793,7 @@ fn commit_text(state: &mut State) {
 
 fn handle_click(
     session: &Rc<Session>,
-    outcome: &Rc<RefCell<Option<Result<Option<(Image, bool, bool)>>>>>,
+    outcome: &Outcome,
     x: f64,
     y: f64,
 ) {
@@ -1075,7 +1094,7 @@ fn draw_chip(context: &cairo::Context, text: &str, x: f64, y: f64) {
 
 fn finish(
     session: &Rc<Session>,
-    outcome: &Rc<RefCell<Option<Result<Option<(Image, bool, bool)>>>>>,
+    outcome: &Outcome,
     intent: Intent,
 ) {
     if *session.finished.borrow() {
@@ -1162,7 +1181,7 @@ fn render_output(
 
 fn cancel(
     session: &Rc<Session>,
-    outcome: &Rc<RefCell<Option<Result<Option<(Image, bool, bool)>>>>>,
+    outcome: &Outcome,
 ) {
     if *session.finished.borrow() {
         return;
@@ -1174,7 +1193,69 @@ fn cancel(
 
 #[cfg(test)]
 mod tests {
-    use super::{resize, Edge, Rect};
+    use super::{render_output, resize, Edge, Rect};
+    use crate::editor::{Annotation, Shape};
+    use crate::kwin::Image;
+
+    fn striped() -> Image {
+        let mut rgb = Vec::new();
+        for y in 0..4u32 {
+            for x in 0..4u32 {
+                rgb.extend_from_slice(&[(x * 40) as u8, (y * 40) as u8, 90]);
+            }
+        }
+        Image {
+            width: 4,
+            height: 4,
+            rgb,
+            scale: 1.0,
+            screen: None,
+        }
+    }
+
+    #[test]
+    fn render_output_crops_the_selection() {
+        let image = striped();
+        let selection = Rect {
+            x: 1.0,
+            y: 1.0,
+            width: 2.0,
+            height: 2.0,
+        };
+        let output = render_output(&image, &[], selection, 1.0).unwrap();
+        assert_eq!((output.width, output.height), (2, 2));
+        let mut expected = Vec::new();
+        for y in 1..3usize {
+            for x in 1..3usize {
+                let index = (y * 4 + x) * 3;
+                expected.extend_from_slice(&image.rgb[index..index + 3]);
+            }
+        }
+        assert_eq!(output.rgb, expected);
+    }
+
+    #[test]
+    fn render_output_places_shapes_in_selection_space() {
+        let image = striped();
+        let selection = Rect {
+            x: 1.0,
+            y: 1.0,
+            width: 2.0,
+            height: 2.0,
+        };
+        let shapes = vec![Annotation {
+            shape: Shape::Box {
+                from: (1.0, 1.0),
+                to: (2.0, 2.0),
+                filled: true,
+            },
+            color: 0,
+            width: 1.0,
+        }];
+        let output = render_output(&image, &shapes, selection, 1.0).unwrap();
+        assert_eq!(&output.rgb[..3], &[255, 76, 76]);
+        assert_ne!(&output.rgb[3..6], &[255, 76, 76]);
+    }
 
     #[test]
     fn corners_normalise_in_any_direction() {
