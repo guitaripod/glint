@@ -1,10 +1,19 @@
 [package]
-name = "glint"
+name = "glint-shot"
 version = "0.1.0"
 edition = "2021"
 license = "GPL-3.0-or-later"
 description = "Fast screenshots for KDE Plasma Wayland, straight through KWin ScreenShot2"
 repository = "https://github.com/guitaripod/glint"
+homepage = "https://github.com/guitaripod/glint"
+readme = "README.md"
+keywords = ["screenshot", "kde", "wayland", "kwin", "plasma"]
+categories = ["command-line-utilities"]
+exclude = ["docs/design.md"]
+
+[[bin]]
+name = "glint"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1"

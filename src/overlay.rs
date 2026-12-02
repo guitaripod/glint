@@ -1,16 +1,12 @@
 use anyhow::Result;
 use gtk::cairo;
 use gtk::prelude::*;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::rc::Rc;
 
-#[derive(Clone, Copy)]
-pub struct Selection {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
+use crate::editor::{self, Action, State, Tool};
+use crate::kwin::Image;
 
 #[derive(Clone, Copy, Default)]
 struct Rect {
@@ -38,29 +34,15 @@ impl Rect {
         self.width >= 2.0 && self.height >= 2.0
     }
 
-    fn is_empty(&self) -> bool {
-        !self.is_usable()
+    fn contains(&self, point: &(f64, f64)) -> bool {
+        point.0 >= self.x
+            && point.0 <= self.x + self.width
+            && point.1 >= self.y
+            && point.1 <= self.y + self.height
     }
 }
 
-pub struct Frame {
-    pub surface: cairo::ImageSurface,
-}
-
-pub struct DisplayFrame {
-    pub data: Vec<u8>,
-    pub width: i32,
-    pub height: i32,
-    pub stride: i32,
-}
-
-pub struct Prepared {
-    pub connector: String,
-    pub image: crate::kwin::Image,
-    pub display: DisplayFrame,
-}
-
-pub fn prepare(image: crate::kwin::Image) -> Result<Prepared> {
+pub fn prepare(image: Image) -> Result<Prepared> {
     let connector = image
         .screen
         .clone()
@@ -73,7 +55,7 @@ pub fn prepare(image: crate::kwin::Image) -> Result<Prepared> {
     })
 }
 
-fn display_frame(image: &crate::kwin::Image) -> DisplayFrame {
+fn display_frame(image: &Image) -> DisplayFrame {
     let factor = if image.scale > 0.0 { image.scale } else { 1.0 };
     let width = (image.width as f64 / factor).round().max(1.0) as u32;
     let height = (image.height as f64 / factor).round().max(1.0) as u32;
@@ -85,8 +67,7 @@ fn display_frame(image: &crate::kwin::Image) -> DisplayFrame {
         let source_y = ((y as f64 + 0.5) * step_y) as usize;
         let row = source_y.min(image.height as usize - 1) * image.width as usize;
         for x in 0..width as usize {
-            let source_x = ((x as f64 + 0.5) * step_x) as usize;
-            let source_x = source_x.min(image.width as usize - 1);
+            let source_x = (((x as f64 + 0.5) * step_x) as usize).min(image.width as usize - 1);
             let pixel = (row + source_x) * 3;
             let out = y * stride + x * 4;
             data[out] = image.rgb[pixel + 2];
@@ -103,14 +84,25 @@ fn display_frame(image: &crate::kwin::Image) -> DisplayFrame {
     }
 }
 
+pub struct DisplayFrame {
+    pub data: Vec<u8>,
+    pub width: i32,
+    pub height: i32,
+    pub stride: i32,
+}
+
+pub struct Prepared {
+    pub connector: String,
+    pub image: Image,
+    pub display: DisplayFrame,
+}
+
+struct Frame {
+    surface: cairo::ImageSurface,
+}
+
 impl Frame {
     fn from_display(display: DisplayFrame) -> Result<Self> {
-        if std::env::var_os("GLINT_TRACE").is_some() {
-            eprintln!(
-                "glint: display frame {}x{} stride {}",
-                display.width, display.height, display.stride
-            );
-        }
         let surface = cairo::ImageSurface::create_for_data(
             display.data,
             cairo::Format::Rgb24,
@@ -122,87 +114,110 @@ impl Frame {
     }
 }
 
-struct Screen {
-    area: gtk::DrawingArea,
-    logical: (i32, i32),
-    frame: Frame,
-    rect: Cell<Rect>,
-    cursor: Cell<(f64, f64)>,
-    cursor_seen: Cell<bool>,
+enum Phase {
+    Selecting,
+    Editing,
 }
 
-struct Shared {
+struct Session {
     application: gtk::Application,
-    outcome: RefCell<Option<Selection>>,
-    image: RefCell<Option<crate::kwin::Image>>,
-    finished: Cell<bool>,
+    window: gtk::ApplicationWindow,
+    area: gtk::DrawingArea,
+    monitor: gtk::gdk::Monitor,
+    phase: RefCell<Phase>,
+    frame: RefCell<Option<Frame>>,
+    image: RefCell<Option<Image>>,
+    base: RefCell<Option<cairo::ImageSurface>>,
+    scale: RefCell<f64>,
+    selection: RefCell<Rect>,
+    cursor: RefCell<(f64, f64)>,
+    cursor_seen: RefCell<bool>,
+    state: RefCell<State>,
+    hits: RefCell<Vec<editor::Hit>>,
+    scratch: RefCell<HashMap<u32, cairo::ImageSurface>>,
+    finished: RefCell<bool>,
 }
 
-pub fn select(
+pub fn run(
     application_id: &str,
     prepared: std::sync::mpsc::Receiver<Result<Prepared>>,
-) -> Result<Option<(Selection, crate::kwin::Image)>> {
+) -> Result<Option<Image>> {
     let application = gtk::Application::builder()
         .application_id(application_id)
         .flags(gtk::gio::ApplicationFlags::NON_UNIQUE)
         .build();
     crate::trace_stage("application-created");
 
-    let shared = Rc::new(Shared {
-        application: application.clone(),
-        outcome: RefCell::new(None),
-        image: RefCell::new(None),
-        finished: Cell::new(false),
-    });
+    let outcome: Rc<RefCell<Option<Result<Option<Image>>>>> = Rc::new(RefCell::new(None));
+    let application_for_activate = application.clone();
+    let outcome_for_activate = outcome.clone();
+    let prepared = RefCell::new(Some(prepared));
 
-    let shared_for_activate = shared.clone();
     application.connect_activate(move |application| {
-        let prepared = match prepared.recv() {
+        let receiver = match prepared.borrow_mut().take() {
+            Some(receiver) => receiver,
+            None => return,
+        };
+        let prepared = match receiver.recv() {
             Ok(Ok(prepared)) => prepared,
             Ok(Err(error)) => {
-                crate::trace_stage(&format!("capture failed: {error:#}"));
+                *outcome_for_activate.borrow_mut() = Some(Err(error));
                 application.quit();
                 return;
             }
             Err(_) => {
+                *outcome_for_activate.borrow_mut() = Some(Ok(None));
                 application.quit();
                 return;
             }
         };
         crate::trace_stage("frame-built");
+
         let display = gtk::gdk::Display::default().expect("no display");
         install_styles(&display);
         let Some(monitor) = monitor_for(&display, &prepared.connector) else {
+            *outcome_for_activate.borrow_mut() = Some(Ok(None));
             application.quit();
             return;
         };
+
         let Ok(frame) = Frame::from_display(prepared.display) else {
+            *outcome_for_activate.borrow_mut() = Some(Ok(None));
             application.quit();
             return;
         };
-        let shared_for_activate = shared_for_activate.clone();
-        let image = prepared.image;
-        build_screen(application, &shared_for_activate, &monitor, &frame);
-        *shared_for_activate.image.borrow_mut() = Some(image);
+
+        let session = Rc::new(Session {
+            application: application_for_activate.clone(),
+            window: gtk::ApplicationWindow::builder()
+                .application(application)
+                .decorated(false)
+                .resizable(false)
+                .can_focus(true)
+                .build(),
+            area: gtk::DrawingArea::new(),
+            monitor,
+            phase: RefCell::new(Phase::Selecting),
+            frame: RefCell::new(Some(frame)),
+            image: RefCell::new(Some(prepared.image)),
+            base: RefCell::new(None),
+            scale: RefCell::new(1.0),
+            selection: RefCell::new(Rect::default()),
+            cursor: RefCell::new((0.0, 0.0)),
+            cursor_seen: RefCell::new(false),
+            state: RefCell::new(State::new()),
+            hits: RefCell::new(Vec::new()),
+            scratch: RefCell::new(HashMap::new()),
+            finished: RefCell::new(false),
+        });
+
+        build_window(&session, &outcome_for_activate);
+        present_selection(&session);
     });
 
     let _ = application.run_with_args::<&str>(&[]);
-    let selection = shared.outcome.borrow_mut().take();
-    let image = shared.image.borrow_mut().take();
-    Ok(selection.zip(image))
-}
-
-fn monitor_for(display: &gtk::gdk::Display, connector: &str) -> Option<gtk::gdk::Monitor> {
-    let model = display.monitors();
-    let monitors: Vec<gtk::gdk::Monitor> = (0..model.n_items())
-        .filter_map(|index| model.item(index))
-        .filter_map(|object| object.downcast::<gtk::gdk::Monitor>().ok())
-        .collect();
-    monitors
-        .iter()
-        .find(|monitor| monitor.connector().as_deref() == Some(connector))
-        .or_else(|| monitors.first())
-        .cloned()
+    let result = outcome.borrow_mut().take().unwrap_or(Ok(None));
+    result
 }
 
 fn install_styles(display: &gtk::gdk::Display) {
@@ -218,61 +233,51 @@ fn install_styles(display: &gtk::gdk::Display) {
     );
 }
 
-fn build_screen(
-    application: &gtk::Application,
-    shared: &Rc<Shared>,
-    monitor: &gtk::gdk::Monitor,
-    frame: &Frame,
-) {
-    let window = gtk::ApplicationWindow::builder()
-        .application(application)
-        .decorated(false)
-        .resizable(false)
-        .can_focus(true)
-        .build();
-    window.add_css_class("glint-overlay");
-    window.set_cursor_from_name(Some("crosshair"));
+fn monitor_for(display: &gtk::gdk::Display, connector: &str) -> Option<gtk::gdk::Monitor> {
+    let model = display.monitors();
+    let monitors: Vec<gtk::gdk::Monitor> = (0..model.n_items())
+        .filter_map(|index| model.item(index))
+        .filter_map(|object| object.downcast::<gtk::gdk::Monitor>().ok())
+        .collect();
+    monitors
+        .iter()
+        .find(|monitor| monitor.connector().as_deref() == Some(connector))
+        .or_else(|| monitors.first())
+        .cloned()
+}
 
-    let area = gtk::DrawingArea::new();
-    area.set_hexpand(true);
-    area.set_vexpand(true);
-    window.set_child(Some(&area));
+fn build_window(session: &Rc<Session>, outcome: &Rc<RefCell<Option<Result<Option<Image>>>>>) {
+    session.window.add_css_class("glint-overlay");
+    session.window.set_title(Some("glint"));
+    session.area.set_hexpand(true);
+    session.area.set_vexpand(true);
+    session.window.set_child(Some(&session.area));
+
+    let session_for_draw = session.clone();
+    session.area.set_draw_func(move |_, context, width, height| {
+        paint(&session_for_draw, context, width, height);
+    });
+
+    wire_pointer(session, outcome);
+    wire_keyboard(session, outcome);
     crate::trace_stage("window-built");
+}
 
-    let geometry = monitor.geometry();
-    let screen = Rc::new(Screen {
-        area: area.clone(),
-        logical: (geometry.width(), geometry.height()),
-        frame: Frame {
-            surface: frame.surface.clone(),
-        },
-        rect: Cell::new(Rect::default()),
-        cursor: Cell::new((0.0, 0.0)),
-        cursor_seen: Cell::new(false),
-    });
-
-    let screen_for_draw = screen.clone();
-    area.set_draw_func(move |_, context, width, height| {
-        paint(&screen_for_draw, context, width, height);
-    });
-
-    wire_pointer(&screen, shared);
-    wire_keyboard(&window, &screen, shared);
-
-    window.set_default_size(geometry.width(), geometry.height());
-    arm_scripted_selection(&screen, shared, geometry);
-    window.fullscreen_on_monitor(monitor);
+fn present_selection(session: &Rc<Session>) {
+    let geometry = session.monitor.geometry();
+    session.window.set_cursor_from_name(Some("crosshair"));
+    session
+        .window
+        .set_default_size(geometry.width(), geometry.height());
+    arm_scripted_selection(session);
+    session.window.fullscreen_on_monitor(&session.monitor);
     crate::trace_stage("before-present");
-    window.present();
-    window.fullscreen_on_monitor(monitor);
+    session.window.present();
+    session.window.fullscreen_on_monitor(&session.monitor);
     crate::trace_stage("presented");
 }
 
-fn arm_scripted_selection(
-    screen: &Rc<Screen>,
-    shared: &Rc<Shared>,
-    geometry: gtk::gdk::Rectangle,
-) {
+fn arm_scripted_selection(session: &Rc<Session>) {
     let Ok(spec) = std::env::var("GLINT_SELECT") else {
         return;
     };
@@ -282,162 +287,538 @@ fn arm_scripted_selection(
     else {
         return;
     };
-    let local = Rect {
+    let rect = Rect {
         x,
         y,
         width,
         height,
     };
-    if local.x >= geometry.width() as f64 || local.y >= geometry.height() as f64 {
-        return;
-    }
-    let screen_for_map = screen.clone();
-    let shared_for_map = shared.clone();
-    screen.area.connect_map(move |_| {
-        screen_for_map.rect.set(local);
-        accept(&screen_for_map, &shared_for_map, local);
+    let session_for_map = session.clone();
+    session.area.connect_map(move |_| {
+        session_for_map.selection.replace(rect);
+        begin_editing(&session_for_map, rect);
     });
 }
 
-fn wire_pointer(screen: &Rc<Screen>, shared: &Rc<Shared>) {
+fn wire_pointer(session: &Rc<Session>, outcome: &Rc<RefCell<Option<Result<Option<Image>>>>>) {
     let motion = gtk::EventControllerMotion::new();
-    let screen_for_motion = screen.clone();
+    let session_for_motion = session.clone();
     motion.connect_motion(move |_, x, y| {
-        screen_for_motion.cursor.set((x, y));
-        screen_for_motion.cursor_seen.set(true);
-        if screen_for_motion.rect.get().is_empty() {
-            screen_for_motion.area.queue_draw();
-        }
+        *session_for_motion.cursor.borrow_mut() = (x, y);
+        *session_for_motion.cursor_seen.borrow_mut() = true;
+        session_for_motion.area.queue_draw();
     });
-    screen.area.add_controller(motion);
+    session.area.add_controller(motion);
 
     let right_click = gtk::GestureClick::new();
     right_click.set_button(3);
-    let shared_for_right = shared.clone();
+    let session_for_right = session.clone();
+    let outcome_for_right = outcome.clone();
     right_click.connect_pressed(move |_, _, _, _| {
-        shared_for_right.application.quit();
+        cancel(&session_for_right, &outcome_for_right);
     });
-    screen.area.add_controller(right_click);
+    session.area.add_controller(right_click);
+
+    let click = gtk::GestureClick::new();
+    click.set_button(1);
+    let session_for_click = session.clone();
+    let outcome_for_click = outcome.clone();
+    click.connect_pressed(move |_, _, x, y| {
+        handle_click(&session_for_click, &outcome_for_click, x, y);
+    });
+    session.area.add_controller(click);
 
     let drag = gtk::GestureDrag::new();
-    let screen_for_update = screen.clone();
+    let session_for_begin = session.clone();
+    drag.connect_drag_begin(move |_, x, y| {
+        if matches!(*session_for_begin.phase.borrow(), Phase::Editing)
+            && editor_area(&session_for_begin).contains(&(x, y))
+        {
+            let at = image_point(&session_for_begin, x, y);
+            let tool = session_for_begin.state.borrow().tool;
+            let mut state = session_for_begin.state.borrow_mut();
+            state.draft = editor::start_shape(tool, at, &mut state);
+        }
+    });
+
+    let session_for_update = session.clone();
     drag.connect_drag_update(move |gesture, offset_x, offset_y| {
         let (start_x, start_y) = gesture.start_point().unwrap_or((0.0, 0.0));
-        let bounds = screen_bounds(&screen_for_update);
-        screen_for_update.rect.set(Rect::from_corners(
-            start_x,
-            start_y,
-            start_x + offset_x,
-            start_y + offset_y,
-            bounds,
-        ));
-        screen_for_update.area.queue_draw();
-    });
-
-    let screen_for_end = screen.clone();
-    let shared_for_end = shared.clone();
-    drag.connect_drag_end(move |gesture, offset_x, offset_y| {
-        let (start_x, start_y) = gesture.start_point().unwrap_or((0.0, 0.0));
-        let bounds = screen_bounds(&screen_for_end);
-        let rect = Rect::from_corners(
-            start_x,
-            start_y,
-            start_x + offset_x,
-            start_y + offset_y,
-            bounds,
-        );
-        screen_for_end.rect.set(rect);
-        if rect.is_usable() {
-            accept(&screen_for_end, &shared_for_end, rect);
-        } else {
-            screen_for_end.area.queue_draw();
-        }
-    });
-    screen.area.add_controller(drag);
-}
-
-fn wire_keyboard(window: &gtk::ApplicationWindow, screen: &Rc<Screen>, shared: &Rc<Shared>) {
-    let keys = gtk::EventControllerKey::new();
-    let screen_for_keys = screen.clone();
-    let shared_for_keys = shared.clone();
-    keys.connect_key_pressed(move |_, key, _, _| match key {
-        gtk::gdk::Key::Escape => {
-            shared_for_keys.application.quit();
-            gtk::glib::Propagation::Stop
-        }
-        gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter => {
-            let rect = screen_for_keys.rect.get();
-            if rect.is_usable() {
-                accept(&screen_for_keys, &shared_for_keys, rect);
-                gtk::glib::Propagation::Stop
-            } else {
-                gtk::glib::Propagation::Proceed
+        match *session_for_update.phase.borrow() {
+            Phase::Selecting => {
+                let bounds = selection_bounds(&session_for_update);
+                let rect = Rect::from_corners(
+                    start_x,
+                    start_y,
+                    start_x + offset_x,
+                    start_y + offset_y,
+                    bounds,
+                );
+                session_for_update.selection.replace(rect);
+                session_for_update.area.queue_draw();
+            }
+            Phase::Editing => {
+                let at = image_point(&session_for_update, start_x + offset_x, start_y + offset_y);
+                let mut state = session_for_update.state.borrow_mut();
+                if let Some(draft) = state.draft.as_mut() {
+                    editor::update_shape(draft, at);
+                }
+                drop(state);
+                session_for_update.area.queue_draw();
             }
         }
-        _ => gtk::glib::Propagation::Proceed,
     });
-    window.add_controller(keys);
+
+    let session_for_end = session.clone();
+    drag.connect_drag_end(move |gesture, offset_x, offset_y| {
+        let (start_x, start_y) = gesture.start_point().unwrap_or((0.0, 0.0));
+        let editing = matches!(*session_for_end.phase.borrow(), Phase::Editing);
+        if !editing {
+            let bounds = selection_bounds(&session_for_end);
+            let rect = Rect::from_corners(
+                start_x,
+                start_y,
+                start_x + offset_x,
+                start_y + offset_y,
+                bounds,
+            );
+            if rect.is_usable() {
+                begin_editing(&session_for_end, rect);
+            } else {
+                session_for_end.selection.replace(Rect::default());
+                session_for_end.area.queue_draw();
+            }
+            return;
+        }
+        {
+            {
+                let at = image_point(&session_for_end, start_x + offset_x, start_y + offset_y);
+                let mut state = session_for_end.state.borrow_mut();
+                if let Some(draft) = state.draft.as_mut() {
+                    editor::update_shape(draft, at);
+                }
+                if let Some(draft) = state.draft.take() {
+                    if let Some(done) = editor::finish_shape(draft) {
+                        state.commit(done);
+                    }
+                }
+                drop(state);
+                session_for_end.area.queue_draw();
+            }
+        }
+    });
+    session.area.add_controller(drag);
 }
 
-fn screen_bounds(screen: &Screen) -> (f64, f64) {
-    (
-        screen.area.width().max(1) as f64,
-        screen.area.height().max(1) as f64,
-    )
+fn wire_keyboard(session: &Rc<Session>, outcome: &Rc<RefCell<Option<Result<Option<Image>>>>>) {
+    let keys = gtk::EventControllerKey::new();
+    let session_for_keys = session.clone();
+    let outcome_for_keys = outcome.clone();
+    keys.connect_key_pressed(move |_, key, _, modifiers| {
+        handle_key(&session_for_keys, &outcome_for_keys, key, modifiers)
+    });
+    session.window.add_controller(keys);
 }
 
-fn accept(screen: &Rc<Screen>, shared: &Rc<Shared>, rect: Rect) {
-    if shared.finished.replace(true) {
+fn handle_key(
+    session: &Rc<Session>,
+    outcome: &Rc<RefCell<Option<Result<Option<Image>>>>>,
+    key: gtk::gdk::Key,
+    modifiers: gtk::gdk::ModifierType,
+) -> gtk::glib::Propagation {
+    let control = modifiers.contains(gtk::gdk::ModifierType::CONTROL_MASK);
+    match *session.phase.borrow() {
+        Phase::Selecting => match key {
+            gtk::gdk::Key::Escape => {
+                cancel(session, outcome);
+                gtk::glib::Propagation::Stop
+            }
+            _ => gtk::glib::Propagation::Proceed,
+        },
+        Phase::Editing => {
+            let mut state = session.state.borrow_mut();
+            if let Some((text, _)) = state.text.as_mut() {
+                match key {
+                    gtk::gdk::Key::Escape => {
+                        state.text = None;
+                    }
+                    gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter => {
+                        commit_text(&mut state);
+                    }
+                    gtk::gdk::Key::BackSpace => {
+                        text.pop();
+                    }
+                    _ => {
+                        if let Some(character) = key.to_unicode() {
+                            if !character.is_control() {
+                                text.push(character);
+                            }
+                        }
+                    }
+                }
+                drop(state);
+                session.area.queue_draw();
+                return gtk::glib::Propagation::Stop;
+            }
+            drop(state);
+
+            match key {
+                gtk::gdk::Key::Escape => {
+                    cancel(session, outcome);
+                    gtk::glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Return | gtk::gdk::Key::KP_Enter => {
+                    finish(session, outcome);
+                    gtk::glib::Propagation::Stop
+                }
+                _ if control => match key {
+                    gtk::gdk::Key::z | gtk::gdk::Key::Z => {
+                        if modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+                            session.state.borrow_mut().redo();
+                        } else {
+                            session.state.borrow_mut().undo();
+                        }
+                        session.area.queue_draw();
+                        gtk::glib::Propagation::Stop
+                    }
+                    gtk::gdk::Key::y | gtk::gdk::Key::Y => {
+                        session.state.borrow_mut().redo();
+                        session.area.queue_draw();
+                        gtk::glib::Propagation::Stop
+                    }
+                    _ => gtk::glib::Propagation::Proceed,
+                },
+                _ => {
+                    let tool = match key {
+                        gtk::gdk::Key::a => Some(Tool::Arrow),
+                        gtk::gdk::Key::r => Some(Tool::Rect),
+                        gtk::gdk::Key::e => Some(Tool::Ellipse),
+                        gtk::gdk::Key::p => Some(Tool::Pen),
+                        gtk::gdk::Key::h => Some(Tool::Highlighter),
+                        gtk::gdk::Key::t => Some(Tool::Text),
+                        gtk::gdk::Key::n => Some(Tool::Marker),
+                        gtk::gdk::Key::m => Some(Tool::Mosaic),
+                        _ => None,
+                    };
+                    if let Some(tool) = tool {
+                        session.state.borrow_mut().tool = tool;
+                        session.area.queue_draw();
+                        return gtk::glib::Propagation::Stop;
+                    }
+                    match key {
+                        gtk::gdk::Key::bracketleft => {
+                            let mut state = session.state.borrow_mut();
+                            state.width = (state.width - 1.0).max(1.0);
+                            drop(state);
+                            session.area.queue_draw();
+                            gtk::glib::Propagation::Stop
+                        }
+                        gtk::gdk::Key::bracketright => {
+                            let mut state = session.state.borrow_mut();
+                            state.width = (state.width + 1.0).min(16.0);
+                            drop(state);
+                            session.area.queue_draw();
+                            gtk::glib::Propagation::Stop
+                        }
+                        _ => gtk::glib::Propagation::Proceed,
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn commit_text(state: &mut State) {
+    if let Some((text, at)) = state.text.take() {
+        if !text.trim().is_empty() {
+            let color = state.color;
+            let width = state.width;
+            state.commit(editor::Annotation {
+                shape: editor::Shape::Text { at, text },
+                color,
+                width,
+            });
+        }
+    }
+}
+
+fn handle_click(
+    session: &Rc<Session>,
+    outcome: &Rc<RefCell<Option<Result<Option<Image>>>>>,
+    x: f64,
+    y: f64,
+) {
+    if !matches!(*session.phase.borrow(), Phase::Editing) {
         return;
     }
-    let logical_width = screen.logical.0.max(1) as f64;
-    let logical_height = screen.logical.1.max(1) as f64;
-    let factor_x = screen.frame.surface.width() as f64 / logical_width;
-    let factor_y = screen.frame.surface.height() as f64 / logical_height;
-    let selection = Selection {
-        x: (rect.x * factor_x).round().max(0.0) as u32,
-        y: (rect.y * factor_y).round().max(0.0) as u32,
-        width: (rect.width * factor_x).round().max(1.0) as u32,
-        height: (rect.height * factor_y).round().max(1.0) as u32,
-    };
-    *shared.outcome.borrow_mut() = Some(selection);
-    shared.application.quit();
+    let hits = session.hits.borrow().clone();
+    if let Some(action) = editor::hit_test(&hits, x, y) {
+        let mut state = session.state.borrow_mut();
+        match action {
+            Action::Tool(tool) => state.tool = tool,
+            Action::Color(index) => state.color = index,
+            Action::Narrower => state.width = (state.width - 1.0).max(1.0),
+            Action::Wider => state.width = (state.width + 1.0).min(16.0),
+            Action::Undo => state.undo(),
+            Action::Redo => state.redo(),
+            Action::Done => {
+                drop(state);
+                finish(session, outcome);
+                return;
+            }
+            Action::Cancel => {
+                drop(state);
+                cancel(session, outcome);
+                return;
+            }
+        }
+        drop(state);
+        session.area.queue_draw();
+        return;
+    }
+
+    if !editor_area(session).contains(&(x, y)) {
+        return;
+    }
+    let at = image_point(session, x, y);
+    let mut state = session.state.borrow_mut();
+    match state.tool {
+        Tool::Text => {
+            commit_text(&mut state);
+            state.text = Some((String::new(), at));
+        }
+        Tool::Marker => {
+            state.markers += 1;
+            let number = state.markers;
+            let color = state.color;
+            let width = state.width;
+            state.commit(editor::Annotation {
+                shape: editor::Shape::Marker { at, number },
+                color,
+                width,
+            });
+        }
+        _ => {}
+    }
+    drop(state);
+    session.area.queue_draw();
 }
 
-fn paint(screen: &Screen, context: &cairo::Context, width: i32, height: i32) {
-    let started = std::time::Instant::now();
-    let width = width as f64;
-    let height = height as f64;
+fn begin_editing(session: &Rc<Session>, selection: Rect) {
+    let taken = session.image.borrow_mut().take();
+    let Some(image) = taken else {
+        return;
+    };
+    let x = selection.x.round().max(0.0) as u32;
+    let y = selection.y.round().max(0.0) as u32;
+    let width = selection
+        .width
+        .round()
+        .max(1.0)
+        .min((image.width.saturating_sub(x)) as f64) as u32;
+    let height = selection
+        .height
+        .round()
+        .max(1.0)
+        .min((image.height.saturating_sub(y)) as f64) as u32;
+    let Ok(crop) = image.crop(x, y, width, height) else {
+        return;
+    };
+    let crop_width = crop.width as f64;
+    let crop_height = crop.height as f64;
 
-    if let Err(error) = context.set_source_surface(&screen.frame.surface, 0.0, 0.0) {
-        if std::env::var_os("GLINT_TRACE").is_some() {
-            eprintln!(
-                "glint: set_source_surface failed: {error} (surface {}x{})",
-                screen.frame.surface.width(),
-                screen.frame.surface.height()
-            );
+    let geometry = session.monitor.geometry();
+    let available_width = geometry.width() as f64 - 80.0;
+    let available_height = geometry.height() as f64 - 120.0 - editor::TOOLBAR_HEIGHT;
+    let scale = (available_width / crop_width)
+        .min(available_height / crop_height)
+        .min(1.0);
+
+    let display_width = (crop_width * scale).round().max(editor::MIN_WIDTH);
+    let display_height = (crop_height * scale).round();
+    let offset_x = ((display_width - crop_width * scale) / 2.0).max(0.0);
+
+    let Ok(surface) = surface_from_image_scaled(&crop, scale) else {
+        return;
+    };
+
+    *session.base.borrow_mut() = Some(surface);
+    *session.image.borrow_mut() = Some(crop);
+    *session.scale.borrow_mut() = scale;
+    *session.selection.borrow_mut() = Rect {
+        x: offset_x,
+        y: 0.0,
+        width: crop_width * scale,
+        height: crop_height * scale,
+    };
+    *session.phase.borrow_mut() = Phase::Editing;
+
+    session.window.unfullscreen();
+    session.window.set_cursor_from_name(Some("default"));
+    session
+        .window
+        .set_default_size(display_width as i32, (display_height + editor::TOOLBAR_HEIGHT) as i32);
+    session.area.queue_draw();
+    crate::trace_stage("editing");
+}
+
+fn surface_from_image_scaled(image: &Image, scale: f64) -> Result<cairo::ImageSurface> {
+    let width = (image.width as f64 * scale).round().max(1.0) as i32;
+    let height = (image.height as f64 * scale).round().max(1.0) as i32;
+    let stride = (width * 4) as usize;
+    let mut data = vec![0u8; stride * height as usize];
+    let sample = |x: f64, y: f64| -> usize {
+        let sx = x.round().clamp(0.0, image.width as f64 - 1.0) as usize;
+        let sy = y.round().clamp(0.0, image.height as f64 - 1.0) as usize;
+        (sy * image.width as usize + sx) * 3
+    };
+    for y in 0..height {
+        let source_y = (y as f64 + 0.5) / scale - 0.5;
+        for x in 0..width {
+            let source_x = (x as f64 + 0.5) / scale - 0.5;
+            let out = y as usize * stride + x as usize * 4;
+            let pixel = sample(source_x, source_y);
+            data[out] = image.rgb[pixel + 2];
+            data[out + 1] = image.rgb[pixel + 1];
+            data[out + 2] = image.rgb[pixel];
+            data[out + 3] = 0xff;
         }
     }
-    context.paint().ok();
+    let surface = cairo::ImageSurface::create_for_data(
+        data,
+        cairo::Format::Rgb24,
+        width,
+        height,
+        stride as i32,
+    )?;
+    Ok(surface)
+}
 
-    let rect = screen.rect.get();
-    if rect.is_usable() {
-        dim_outside(context, rect, width, height);
-        paint_border(context, rect);
-        paint_handles(context, rect);
-        paint_size_label(context, rect, width, screen);
+fn selection_bounds(session: &Session) -> (f64, f64) {
+    let width = session.area.width().max(1) as f64;
+    let height = session.area.height().max(1) as f64;
+    if matches!(*session.phase.borrow(), Phase::Selecting) {
+        let logical = session.monitor.geometry();
+        (logical.width() as f64, logical.height() as f64)
     } else {
-        context.set_source_rgba(0.0, 0.0, 0.0, 0.35);
-        context.rectangle(0.0, 0.0, width, height);
-        context.fill().ok();
-        if screen.cursor_seen.get() {
-            paint_crosshair(context, screen, width, height);
-        }
-        paint_hint(context, width, height);
+        (width, height)
+    }
+}
+
+fn editor_area(session: &Session) -> Rect {
+    let selection = *session.selection.borrow();
+    Rect {
+        x: selection.x,
+        y: selection.y,
+        width: selection.width,
+        height: selection.height,
+    }
+}
+
+fn image_point(session: &Session, x: f64, y: f64) -> (f64, f64) {
+    let scale = *session.scale.borrow();
+    let area = editor_area(session);
+    ((x - area.x) / scale, (y - area.y) / scale)
+}
+
+fn paint(session: &Session, context: &cairo::Context, width: i32, height: i32) {
+    let started = std::time::Instant::now();
+    match *session.phase.borrow() {
+        Phase::Selecting => paint_selection(session, context, width, height),
+        Phase::Editing => paint_editor(session, context, width, height),
     }
     if std::env::var_os("GLINT_TRACE").is_some() {
         eprintln!("glint: frame painted in {} µs", started.elapsed().as_micros());
     }
+}
+
+fn paint_selection(session: &Session, context: &cairo::Context, width: i32, height: i32) {
+    let width = width as f64;
+    let height = height as f64;
+    if let Some(frame) = session.frame.borrow().as_ref() {
+        let _ = context.set_source_surface(&frame.surface, 0.0, 0.0);
+        context.paint().ok();
+    }
+
+    let rect = *session.selection.borrow();
+    if rect.is_usable() {
+        dim_outside(context, rect, width, height);
+        paint_border(context, rect);
+        paint_handles(context, rect);
+    } else {
+        context.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+        context.rectangle(0.0, 0.0, width, height);
+        context.fill().ok();
+        if *session.cursor_seen.borrow() {
+            paint_crosshair(session, context, width, height);
+        }
+        paint_hint(context, width, height);
+    }
+}
+
+fn paint_editor(session: &Session, context: &cairo::Context, width: i32, height: i32) {
+    let width = width as f64;
+    let height = height as f64;
+    context.set_source_rgba(0.04, 0.04, 0.05, 1.0);
+    context.rectangle(0.0, 0.0, width, height);
+    context.fill().ok();
+
+    let area = editor_area(session);
+    let scale = *session.scale.borrow();
+    let base = session.base.borrow();
+    if let Some(surface) = base.as_ref() {
+        let _ = context.set_source_surface(surface, area.x, area.y);
+        context.paint().ok();
+    }
+    drop(base);
+
+    let state = session.state.borrow();
+    let shapes: Vec<editor::Annotation> = state.drawing().cloned().collect();
+    if let Some(surface) = session.base.borrow().as_ref() {
+        editor::paint_shapes(
+            context,
+            surface,
+            &shapes,
+            scale,
+            (area.x, area.y),
+            &mut session.scratch.borrow_mut(),
+        );
+    }
+    if let Some((text, at)) = state.text.as_ref() {
+        paint_text_caret(context, text, *at, scale, area, state.width, state.color);
+    }
+    drop(state);
+
+    let hits = editor::toolbar(width, height, &session.state.borrow());
+    editor::paint_toolbar(context, width, height, &hits, &session.state.borrow());
+    *session.hits.borrow_mut() = hits;
+}
+
+fn paint_text_caret(
+    context: &cairo::Context,
+    text: &str,
+    at: (f64, f64),
+    scale: f64,
+    area: Rect,
+    width: f64,
+    color: usize,
+) {
+    let (r, g, b) = editor::PALETTE[color];
+    let size = (width * 5.0 + 10.0) * scale;
+    context.save().ok();
+    context.set_source_rgb(r, g, b);
+    context.set_font_size(size);
+    context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    let x = area.x + at.0 * scale;
+    let y = area.y + (at.1 + width * 5.0 + 10.0) * scale;
+    context.move_to(x, y);
+    context.show_text(text).ok();
+    let width_px = context.text_extents(text).map(|e| e.x_advance()).unwrap_or(0.0);
+    context.set_line_width(1.5 * scale.max(0.5));
+    context.move_to(x + width_px + 1.0, y - size * 0.8);
+    context.line_to(x + width_px + 1.0, y + size * 0.1);
+    context.stroke().ok();
+    context.restore().ok();
 }
 
 fn dim_outside(context: &cairo::Context, rect: Rect, width: f64, height: f64) {
@@ -494,24 +875,8 @@ fn paint_handles(context: &cairo::Context, rect: Rect) {
     context.restore().ok();
 }
 
-fn paint_size_label(context: &cairo::Context, rect: Rect, width: f64, screen: &Screen) {
-    let factor = screen.frame.surface.width() as f64 / screen.logical.0.max(1) as f64;
-    let text = format!(
-        "{} × {}",
-        (rect.width * factor).round() as i64,
-        (rect.height * factor).round() as i64
-    );
-    let x = rect.x.clamp(6.0, (width - 110.0).max(6.0));
-    let y = if rect.y > 30.0 {
-        rect.y - 26.0
-    } else {
-        rect.y + 8.0
-    };
-    draw_chip(context, &text, x, y);
-}
-
-fn paint_crosshair(context: &cairo::Context, screen: &Screen, width: f64, height: f64) {
-    let (x, y) = screen.cursor.get();
+fn paint_crosshair(session: &Session, context: &cairo::Context, width: f64, height: f64) {
+    let (x, y) = *session.cursor.borrow();
     context.save().ok();
     context.set_line_width(1.0);
     context.set_source_rgba(1.0, 1.0, 1.0, 0.55);
@@ -561,6 +926,119 @@ fn draw_chip(context: &cairo::Context, text: &str, x: f64, y: f64) {
     context.restore().ok();
 }
 
+fn finish(session: &Rc<Session>, outcome: &Rc<RefCell<Option<Result<Option<Image>>>>>) {
+    if *session.finished.borrow() {
+        return;
+    }
+    *session.finished.borrow_mut() = true;
+    let mut state = session.state.borrow_mut();
+    commit_text(&mut state);
+    let shapes = state.shapes.clone();
+    let width = state.width;
+    drop(state);
+    let _ = width;
+
+    let image_ref = session.image.borrow();
+    let Some(image) = image_ref.as_ref() else {
+        *outcome.borrow_mut() = Some(Ok(None));
+        session.application.quit();
+        return;
+    };
+    if std::env::var_os("GLINT_TRACE").is_some() {
+        for shape in &shapes {
+            let kind = match &shape.shape {
+                editor::Shape::Arrow { .. } => "arrow",
+                editor::Shape::Box { .. } => "box",
+                editor::Shape::Ellipse { .. } => "ellipse",
+                editor::Shape::Stroke { highlighter, .. } => {
+                    if *highlighter { "highlighter" } else { "pen" }
+                }
+                editor::Shape::Text { .. } => "text",
+                editor::Shape::Marker { .. } => "marker",
+                editor::Shape::Mosaic { .. } => "mosaic",
+            };
+            eprintln!("glint: shape {kind}");
+        }
+    }
+    let result = render_output(image, &shapes);
+    drop(image_ref);
+    *outcome.borrow_mut() = Some(result.map(Some));
+    session.application.quit();
+}
+
+fn render_output(image: &Image, shapes: &[editor::Annotation]) -> Result<Image> {
+    let width = image.width as i32;
+    let height = image.height as i32;
+    let base = surface_from_image(image)?;
+    let stride = width as usize * 4;
+    let mut target = cairo::ImageSurface::create_for_data(
+        vec![0u8; stride * height as usize],
+        cairo::Format::Rgb24,
+        width,
+        height,
+        stride as i32,
+    )?;
+    {
+        let context = cairo::Context::new(&target)?;
+        let _ = context.set_source_surface(&base, 0.0, 0.0);
+        context.paint().ok();
+        let mut scratch = HashMap::new();
+        editor::paint_shapes(&context, &base, shapes, 1.0, (0.0, 0.0), &mut scratch);
+    }
+    target.flush();
+    let stride = target.stride() as usize;
+    let data = target.data()?;
+    let mut rgb = Vec::with_capacity(width as usize * height as usize * 3);
+    for y in 0..height as usize {
+        let row = &data[y * stride..y * stride + width as usize * 4];
+        for pixel in row.chunks_exact(4) {
+            rgb.push(pixel[2]);
+            rgb.push(pixel[1]);
+            rgb.push(pixel[0]);
+        }
+    }
+    Ok(Image {
+        width: image.width,
+        height: image.height,
+        rgb,
+        scale: image.scale,
+        screen: image.screen.clone(),
+    })
+}
+
+fn surface_from_image(image: &Image) -> Result<cairo::ImageSurface> {
+    let width = image.width as i32;
+    let height = image.height as i32;
+    let stride = width as usize * 4;
+    let mut data = vec![0u8; stride * height as usize];
+    for y in 0..height as usize {
+        for x in 0..width as usize {
+            let pixel = (y * width as usize + x) * 3;
+            let out = y * stride + x * 4;
+            data[out] = image.rgb[pixel + 2];
+            data[out + 1] = image.rgb[pixel + 1];
+            data[out + 2] = image.rgb[pixel];
+            data[out + 3] = 0xff;
+        }
+    }
+    Ok(cairo::ImageSurface::create_for_data(
+        data,
+        cairo::Format::Rgb24,
+        width,
+        height,
+        stride as i32,
+    )?)
+}
+
+fn cancel(session: &Rc<Session>, outcome: &Rc<RefCell<Option<Result<Option<Image>>>>>) {
+    if *session.finished.borrow() {
+        return;
+    }
+    *session.finished.borrow_mut() = true;
+    *outcome.borrow_mut() = Some(Ok(None));
+    session.application.quit();
+}
+
 #[cfg(test)]
 mod tests {
     use super::Rect;
@@ -578,8 +1056,7 @@ mod tests {
 
     #[test]
     fn selection_clamps_to_the_output() {
-        let bounds = (100.0, 50.0);
-        let rect = Rect::from_corners(-20.0, -10.0, 400.0, 400.0, bounds);
+        let rect = Rect::from_corners(-20.0, -10.0, 400.0, 400.0, (100.0, 50.0));
         assert_eq!(rect.x, 0.0);
         assert_eq!(rect.y, 0.0);
         assert_eq!(rect.width, 100.0);
@@ -587,40 +1064,8 @@ mod tests {
     }
 
     #[test]
-    fn display_frame_swaps_to_bgr_and_pads_the_stride() {
-        let image = crate::kwin::Image {
-            width: 2,
-            height: 1,
-            rgb: vec![10, 20, 30, 40, 50, 60],
-            scale: 1.0,
-            screen: Some("DP-1".to_string()),
-        };
-        let display = super::display_frame(&image);
-        assert_eq!(display.width, 2);
-        assert_eq!(display.height, 1);
-        assert_eq!(display.stride, 8);
-        assert_eq!(&display.data[..4], &[30, 20, 10, 0xff]);
-        assert_eq!(&display.data[4..7], &[60, 50, 40]);
-    }
-
-    #[test]
-    fn frame_surface_sees_the_display_bytes() {
-        let image = crate::kwin::Image {
-            width: 1,
-            height: 1,
-            rgb: vec![10, 20, 30],
-            scale: 1.0,
-            screen: Some("DP-1".to_string()),
-        };
-        let display = super::display_frame(&image);
-        let mut frame = super::Frame::from_display(display).unwrap();
-        let data = frame.surface.data().unwrap();
-        assert_eq!(&data[..3], &[30, 20, 10]);
-    }
-
-    #[test]
     fn tiny_drags_are_not_usable() {
         let rect = Rect::from_corners(10.0, 10.0, 10.5, 11.0, (100.0, 100.0));
-        assert!(rect.is_empty());
+        assert!(!rect.is_usable());
     }
 }

@@ -60,13 +60,31 @@ maximum scale of the whole session, which would blur a 100 % output by 2×.
 
 ## Install
 
-```sh
-~/Dev/rust/glint/scripts/install.sh
+Arch (AUR):
+
+```
+yay -S glint
 ```
 
-Installs `~/.local/bin/glint` and `~/.local/share/applications/glint.desktop`
-(the desktop entry declares `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`,
-which older KWin releases require before they will answer).
+Any distribution, from crates.io (`cargo install glint-shot` installs the `glint`
+binary):
+
+```
+cargo install glint-shot
+```
+
+Prebuilt binary from the [releases](https://github.com/guitaripod/glint/releases):
+the tarball holds `glint`, `glint.desktop.in` and `install.sh`, which installs both
+into `~/.local` (`PREFIX=/usr sudo ./install.sh` for a system install).
+
+From source:
+
+```sh
+scripts/install.sh
+```
+
+The desktop entry declares `X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2`,
+which older KWin releases require before they will answer.
 
 Then bind a key: System Settings → Shortcuts → Add → Command/URL → `glint`, and
 clear the stock Spectacle rectangle action if you want glint to own the key.
@@ -83,9 +101,32 @@ clear the stock Spectacle rectangle action if you want glint to own the key.
 -v, --verbose         print capture and encode timings
 ```
 
-In the overlay: drag to select, `Esc` or right click cancels, `Enter` accepts the
-current selection. The overlay covers the output under the cursor; `glint full` is
-the one that spans every display.
+In the overlay: drag to select, `Esc` or right click cancels. The overlay covers the
+output under the cursor; `glint full` is the one that spans every display.
+
+## Editing
+
+The selection opens an editor with the crop at full resolution and a toolbar:
+
+| | tool | key |
+| --- | --- | --- |
+| → | arrow | `A` |
+| ▭ | rectangle | `R` |
+| ◯ | ellipse | `E` |
+| ✎ | pen | `P` |
+| ▬ | highlighter | `H` |
+| T | text | `T` |
+| ① | numbered marker | `N` |
+| ▦ | mosaic | `M` |
+
+Colours are the six swatches, stroke width is `[` and `]`, `Ctrl+Z` and `Ctrl+Shift+Z`
+undo and redo. `Enter` or the green tick
+finishes and delivers; `Esc`, the red cross or a right click throws the capture away.
+Text is typed in place, `Enter` commits it and `Esc` drops it.
+
+Annotations live in image pixels, not screen pixels, so a selection on a 200 %-scale
+output exports at 4K with annotation strokes to match. The mosaic samples the frozen
+frame, so nothing under it is recoverable from the file.
 
 ## Requirements
 

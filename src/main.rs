@@ -1,3 +1,4 @@
+mod editor;
 mod kwin;
 mod overlay;
 mod pipeline;
@@ -87,18 +88,12 @@ fn capture_region(options: Options) -> Result<()> {
         let _ = sender.send(prepared);
     });
 
-    let Some((selection, image)) = overlay::select(APPLICATION_ID, receiver)? else {
+    let Some(edited) = overlay::run(APPLICATION_ID, receiver)? else {
         trace_stage("cancelled");
         return Ok(());
     };
-    trace_stage("selected");
-    let cropped = image.crop(
-        selection.x,
-        selection.y,
-        selection.width,
-        selection.height,
-    )?;
-    deliver(cropped, &options, started.elapsed())
+    trace_stage("edited");
+    deliver(edited, &options, started.elapsed())
 }
 
 fn capture_preset(options: Options, target: Target, native: bool) -> Result<()> {
@@ -209,6 +204,10 @@ impl Options {
                     print_help();
                     std::process::exit(0);
                 }
+                "-V" | "--version" => {
+                    println!("glint {}", env!("CARGO_PKG_VERSION"));
+                    std::process::exit(0);
+                }
                 other => bail!("unknown argument `{other}`; try --help"),
             }
         }
@@ -235,6 +234,7 @@ options:
       --no-notify       do not show a notification
   -c, --cursor          include the mouse cursor
   -v, --verbose         print capture and encode timings
+  -V, --version         print the version
   -h, --help            this text"
     );
 }

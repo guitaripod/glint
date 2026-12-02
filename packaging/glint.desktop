@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=glint
+Comment=Fast screenshots for KDE Plasma Wayland
+Exec=/usr/bin/glint
+Icon=camera-photo
+Terminal=false
+Categories=Graphics;Utility;
+X-KDE-DBUS-Restricted-Interfaces=org.kde.KWin.ScreenShot2;
