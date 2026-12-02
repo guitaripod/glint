@@ -3,6 +3,16 @@
 Fast screenshots for KDE Plasma Wayland, straight through KWin's `ScreenShot2` interface:
 no xdg-desktop-portal, no Qt, no virtual-desktop stitch.
 
+[![crates.io](https://img.shields.io/crates/v/glint-shot?style=flat-square&label=crates.io)](https://crates.io/crates/glint-shot)
+[![AUR](https://img.shields.io/aur/version/glint-shot?style=flat-square&label=AUR)](https://aur.archlinux.org/packages/glint-shot)
+[![release](https://img.shields.io/github/v/release/guitaripod/glint?style=flat-square&label=release)](https://github.com/guitaripod/glint/releases)
+[![license](https://img.shields.io/badge/license-GPL--3.0--or--later-3ddc97?style=flat-square)](#license)
+[![platform](https://img.shields.io/badge/platform-Plasma%206%20%C2%B7%20Wayland-1d99f3?style=flat-square)](#requirements)
+
+![the glint editor: a crop with an arrow, a blurred heading, a text note and a numbered marker, the toolbar below](https://raw.githubusercontent.com/guitaripod/glint/master/docs/images/editor.png)
+
+## Numbers
+
 | | glint | Spectacle 6.8.3 |
 | --- | --- | --- |
 | region drag → saved | **83 ms** | ~3400 ms |
@@ -11,6 +21,33 @@ no xdg-desktop-portal, no Qt, no virtual-desktop stitch.
 
 Median of 9–13 runs on Plasma 6.8.3 with four displays (3840×2160, 1920×1200, a
 2160×3840 portrait, and a 4K TV at 200 % scale).
+
+![bar chart: glint 83 ms versus Spectacle 3400 ms for a region capture, 68 versus 381 for one 4K display](https://raw.githubusercontent.com/guitaripod/glint/master/docs/images/latency.png)
+
+## Editing
+
+The selection opens in place — the frozen screen, dimmed outside your crop, with a
+floating toolbar next to it. The crop is resizable from any edge or corner.
+
+![the toolbar: arrow, rectangle, ellipse, pen, highlighter, text, marker, blur, mosaic, eight colours, width, fill, undo, redo, copy, save, discard, with the blur tool hovered and named](https://raw.githubusercontent.com/guitaripod/glint/master/docs/images/toolbar.png)
+
+| | tool | key | | tool | key |
+| --- | --- | --- | --- | --- | --- |
+| → | arrow | `A` | T | text | `T` |
+| ▭ | rectangle | `R` | ① | numbered marker | `N` |
+| ◯ | ellipse | `E` | ◉ | gaussian blur | `B` |
+| ✎ | pen | `P` | ▦ | mosaic | `M` |
+| ▬ | highlighter | `H` | | | |
+
+Eight colours, stroke width `[` `]`, filled shapes `F`, `Ctrl+Z` / `Ctrl+Shift+Z`
+undo and redo. `Ctrl+C` copies, `Ctrl+S` saves, `Enter` does both, `Esc` or a right
+click throws the capture away. Hover a button and it lifts, then names itself with its
+shortcut.
+
+Blur is a separable Gaussian (three box passes) computed once at native resolution
+and cached as a patch, so painting stays a blit; the mosaic samples the frozen frame,
+so nothing under it survives in the file. Annotations are stored in image pixels:
+a crop from a 200 %-scale output exports at 4K with strokes to match.
 
 ## Install
 
@@ -45,36 +82,13 @@ glint area x,y,w,h    an explicit rectangle
 -v, --verbose         print timings
 ```
 
-## Editing
-
-The selection opens in place — the frozen screen, dimmed outside your crop, with a
-toolbar next to it. The crop is resizable: drag any edge or corner.
-
-| | tool | key | | tool | key |
-| --- | --- | --- | --- | --- | --- |
-| → | arrow | `A` | T | text | `T` |
-| ▭ | rectangle | `R` | ① | numbered marker | `N` |
-| ◯ | ellipse | `E` | ◉ | gaussian blur | `B` |
-| ✎ | pen | `P` | ▦ | mosaic | `M` |
-| ▬ | highlighter | `H` | | | |
-
-Eight colours, stroke width `[` `]`, filled shapes `F`, `Ctrl+Z` / `Ctrl+Shift+Z`
-undo and redo. `Ctrl+C` copies, `Ctrl+S` saves, `Enter` does both, `Esc` or a right
-click throws the capture away. The bar is hoverable: buttons lift and name themselves
-with their shortcut after a moment, everything outside the crop dims to 60 %.
-
-Blur is a separable Gaussian (three box passes) computed once at native resolution
-and cached as a patch, so painting stays a blit; the mosaic samples the frozen frame,
-so nothing under it survives in the file. Annotations are stored in image pixels:
-a crop from a 200 %-scale output exports at 4K with strokes to match.
-
 ## Why it is fast
 
 - **No portal.** xdg-desktop-portal-kde re-encodes the frame to a temporary PNG
   before answering; that alone is ~400 ms for 4K.
-- **No stitch.** Spectacle's region mode captures every output at
-  `ceil(max scale)` and composes one 15840×7994 RGBA canvas (506 MB) before you may
-  drag. glint captures one output and crops.
+- **No stitch.** Spectacle's region mode captures every output at `ceil(max scale)`
+  and composes one 15840×7994 RGBA canvas (506 MB) before you may drag. glint
+  captures one output and crops.
 - **No toolkit tax.** GSK's Vulkan renderer costs 100–150 ms on first frame; glint
   pins the cairo renderer (2 ms) and overlaps the capture with GTK init.
 
