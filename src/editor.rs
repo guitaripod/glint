@@ -237,6 +237,11 @@ impl State {
         self.levels[tool.index()] = next as usize;
     }
 
+    pub fn reset_level(&mut self) {
+        let tool = self.tool;
+        self.levels[tool.index()] = tool.default_level();
+    }
+
     pub fn can_undo(&self) -> bool {
         !self.shapes.is_empty()
     }
@@ -244,6 +249,20 @@ impl State {
     pub fn can_redo(&self) -> bool {
         !self.redo.is_empty()
     }
+}
+
+/// Applies a wheel gesture to whatever sits under the pointer, falling back to the active tool.
+pub fn scroll(state: &mut State, hovered: Option<Action>, steps: i32) -> bool {
+    if steps == 0 {
+        return false;
+    }
+    if matches!(hovered, Some(Action::Color(_))) {
+        state.color = (state.color as i32 + steps).rem_euclid(PALETTE.len() as i32) as usize;
+        return true;
+    }
+    let level = state.level(state.tool);
+    state.step(steps);
+    state.level(state.tool) != level
 }
 
 fn actions() -> Vec<Action> {
@@ -1141,7 +1160,7 @@ pub fn finish_shape(annotation: Annotation) -> Option<Annotation> {
 
 #[cfg(test)]
 mod tests {
-    use super::{State, Tool};
+    use super::{Action, State, Tool};
     use gtk::cairo;
     use std::rc::Rc;
 
@@ -1170,6 +1189,79 @@ mod tests {
         assert_eq!(state.size(Tool::Arrow), 2.0);
         assert_eq!(state.size(Tool::Blur), 14.0);
         assert_eq!(state.size(Tool::Mosaic), 10.0);
+    }
+
+    #[test]
+    fn the_wheel_steps_the_active_tool_and_clamps_at_both_ends() {
+        let mut state = State::new();
+        state.tool = Tool::Arrow;
+        assert_eq!(state.size(Tool::Arrow), 4.0);
+        assert!(super::scroll(&mut state, None, 1));
+        assert_eq!(state.size(Tool::Arrow), 6.0);
+        for _ in 0..10 {
+            super::scroll(&mut state, None, 1);
+        }
+        assert_eq!(state.level(Tool::Arrow), super::STROKE_LEVELS.len() - 1);
+        assert!(!super::scroll(&mut state, None, 1));
+        assert_eq!(state.size(Tool::Arrow), 16.0);
+        for _ in 0..10 {
+            super::scroll(&mut state, None, -1);
+        }
+        assert_eq!(state.level(Tool::Arrow), 0);
+        assert!(!super::scroll(&mut state, None, -1));
+        assert_eq!(state.size(Tool::Arrow), 1.0);
+    }
+
+    #[test]
+    fn the_wheel_over_a_colour_wraps_around_the_palette() {
+        let mut state = State::new();
+        state.color = 3;
+        let level = state.level(state.tool);
+        assert!(super::scroll(&mut state, Some(Action::Color(7)), 1));
+        assert_eq!(state.color, 4);
+        assert!(super::scroll(&mut state, Some(Action::Color(2)), 1));
+        assert_eq!(state.color, 5);
+        state.color = 7;
+        assert!(super::scroll(&mut state, Some(Action::Color(0)), 1));
+        assert_eq!(state.color, 0);
+        assert!(super::scroll(&mut state, Some(Action::Color(0)), -1));
+        assert_eq!(state.color, 7);
+        assert!(!super::scroll(&mut state, Some(Action::Color(0)), 0));
+        assert_eq!(state.color, 7);
+        assert_eq!(state.level(state.tool), level);
+    }
+
+    #[test]
+    fn the_wheel_over_the_size_buttons_steps_only_the_active_tool() {
+        let mut state = State::new();
+        state.tool = Tool::Mosaic;
+        let arrow = state.level(Tool::Arrow);
+        let blur = state.level(Tool::Blur);
+        assert!(super::scroll(&mut state, Some(Action::SizeUp), 1));
+        assert_eq!(state.level(Tool::Mosaic), 2);
+        assert_eq!(state.level(Tool::Arrow), arrow);
+        assert_eq!(state.level(Tool::Blur), blur);
+        assert!(super::scroll(&mut state, Some(Action::SizeDown), -1));
+        assert_eq!(state.level(Tool::Mosaic), 1);
+        assert_eq!(state.level(Tool::Arrow), arrow);
+        assert_eq!(state.level(Tool::Blur), blur);
+    }
+
+    #[test]
+    fn reset_level_restores_only_the_active_tool() {
+        let mut state = State::new();
+        state.tool = Tool::Arrow;
+        state.step(-1);
+        state.step(-1);
+        state.tool = Tool::Blur;
+        state.step(1);
+        assert_ne!(state.level(Tool::Blur), Tool::Blur.default_level());
+        assert_ne!(state.level(Tool::Arrow), Tool::Arrow.default_level());
+        state.reset_level();
+        assert_eq!(state.level(Tool::Blur), Tool::Blur.default_level());
+        assert_ne!(state.level(Tool::Arrow), Tool::Arrow.default_level());
+        assert_eq!(state.level(Tool::Arrow), 1);
+        assert_eq!(state.level(Tool::Mosaic), Tool::Mosaic.default_level());
     }
 
     #[test]

@@ -52,11 +52,16 @@ is cached by strength, so a Focus costs about 40 ms at 4K and every Focus at tha
 strength shares it.
 
 Eight colours, filled shapes `F`, `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo. `[` and `]`
-step the active tool's size: stroke thickness, blur strength 4–50 px, mosaic block
-6–28 px, spotlight dim 30–90 %. The bar shows the number with its unit, each tool
-remembers its own level, disabled buttons dim, and hovering names the tool with its
-current value. `Ctrl+C` copies, `Ctrl+S` saves, `Enter` does both, `Esc` or a right
-click throws the capture away.
+step the active tool's size and so does the wheel, one notch per level, up for larger:
+stroke thickness, blur strength 4–50 px, mosaic block 6–28 px, spotlight dim 30–90 %.
+Over a colour swatch the wheel cycles the palette instead, wrapping at either end, and
+`0` puts the active tool back to its default. The bar shows the number with its unit,
+each tool remembers its own level, disabled buttons dim, and hovering names the tool
+with its current value. `Tab` and `Shift+Tab` switch to the next and previous tool,
+wrapping through all eleven, and `1` to `8` pick a palette colour. `Ctrl+C` copies,
+`Ctrl+S` saves, `Enter` does both, `Esc` throws the capture away. A right click while a
+shape is in progress drops just that shape and leaves the editor open; with nothing in
+progress it throws the capture away too.
 
 Blur is a separable Gaussian (three box passes) computed once at native resolution and
 cached as a patch, so painting stays a blit; the mosaic samples the frozen frame, so

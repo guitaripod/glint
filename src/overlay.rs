@@ -179,6 +179,7 @@ struct Session {
     hover_since: RefCell<Option<std::time::Instant>>,
     hover_alpha: std::cell::Cell<f64>,
     tip_alpha: std::cell::Cell<f64>,
+    scroll_accum: std::cell::Cell<f64>,
 }
 
 pub fn run(
@@ -260,6 +261,7 @@ pub fn run(
             hover_since: RefCell::new(None),
             hover_alpha: std::cell::Cell::new(0.0),
             tip_alpha: std::cell::Cell::new(0.0),
+            scroll_accum: std::cell::Cell::new(0.0),
         });
 
         build_window(&session, &outcome_for_activate);
@@ -310,6 +312,7 @@ fn build_window(session: &Rc<Session>, outcome: &Outcome) {
     });
 
     wire_pointer(session, outcome);
+    wire_scroll(session);
     wire_keyboard(session, outcome);
     start_animation(session);
     crate::trace_stage("window-built");
@@ -424,7 +427,9 @@ fn wire_pointer(session: &Rc<Session>, outcome: &Outcome) {
     let session_for_right = session.clone();
     let outcome_for_right = outcome.clone();
     right_click.connect_pressed(move |_, _, _, _| {
-        cancel(&session_for_right, &outcome_for_right);
+        if !discard_draft(&session_for_right) {
+            cancel(&session_for_right, &outcome_for_right);
+        }
     });
     session.area.add_controller(right_click);
 
@@ -554,6 +559,27 @@ fn wire_pointer(session: &Rc<Session>, outcome: &Outcome) {
     session.area.add_controller(drag);
 }
 
+/// Drops the in-flight draft without ending the capture, and reports whether it had one.
+fn discard_draft(session: &Session) -> bool {
+    if !matches!(*session.phase.borrow(), Phase::Editing) {
+        return false;
+    }
+    let text = session.state.borrow_mut().text.take().is_some();
+    let drawing = matches!(*session.drag.borrow(), Drag::Drawing)
+        && session.state.borrow().draft.is_some();
+    let resizing = matches!(*session.drag.borrow(), Drag::Resizing(_));
+    if !text && !drawing && !resizing {
+        return false;
+    }
+    *session.drag.borrow_mut() = Drag::None;
+    session.state.borrow_mut().draft = None;
+    if let Some((_, _, original)) = session.resize_origin.borrow_mut().take() {
+        *session.selection.borrow_mut() = original;
+    }
+    session.area.queue_draw();
+    true
+}
+
 fn commit(session: &Rc<Session>, mut annotation: editor::Annotation) {
     let factor = *session.factor.borrow();
     let image_ref = session.image.borrow();
@@ -649,6 +675,33 @@ fn update_cursor(session: &Session, x: f64, y: f64) {
     }
 }
 
+fn wire_scroll(session: &Rc<Session>) {
+    let scroll = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+    let session_for_scroll = session.clone();
+    scroll.connect_scroll(move |_, _dx, dy| {
+        if !matches!(*session_for_scroll.phase.borrow(), Phase::Editing) {
+            return gtk::glib::Propagation::Stop;
+        }
+        let total = session_for_scroll.scroll_accum.get() + dy;
+        let whole = total.trunc();
+        session_for_scroll.scroll_accum.set(total - whole);
+        let steps = (-(whole as i32)).clamp(-3, 3);
+        let hovered = {
+            let hover = *session_for_scroll.hover.borrow();
+            hover.and_then(|index| session_for_scroll.hits.borrow().get(index).map(|hit| hit.action))
+        };
+        let changed = {
+            let mut state = session_for_scroll.state.borrow_mut();
+            editor::scroll(&mut state, hovered, steps)
+        };
+        if changed {
+            session_for_scroll.area.queue_draw();
+        }
+        gtk::glib::Propagation::Stop
+    });
+    session.area.add_controller(scroll);
+}
+
 fn wire_keyboard(session: &Rc<Session>, outcome: &Outcome) {
     let keys = gtk::EventControllerKey::new();
     let session_for_keys = session.clone();
@@ -733,7 +786,18 @@ fn handle_key(
             }
             _ => gtk::glib::Propagation::Proceed,
         },
+        gtk::gdk::Key::Tab | gtk::gdk::Key::ISO_Left_Tab => {
+            let backwards = key == gtk::gdk::Key::ISO_Left_Tab
+                || modifiers.contains(gtk::gdk::ModifierType::SHIFT_MASK);
+            cycle_tool(session, backwards);
+            gtk::glib::Propagation::Stop
+        }
         _ => {
+            if let Some(index) = palette_digit(key) {
+                session.state.borrow_mut().color = index;
+                session.area.queue_draw();
+                return gtk::glib::Propagation::Stop;
+            }
             let tool = match key {
                 gtk::gdk::Key::a => Some(Tool::Arrow),
                 gtk::gdk::Key::r => Some(Tool::Rect),
@@ -754,6 +818,11 @@ fn handle_key(
                 return gtk::glib::Propagation::Stop;
             }
             match key {
+                gtk::gdk::Key::_0 => {
+                    session.state.borrow_mut().reset_level();
+                    session.area.queue_draw();
+                    gtk::glib::Propagation::Stop
+                }
                 gtk::gdk::Key::f => {
                     let mut state = session.state.borrow_mut();
                     state.filled = !state.filled;
@@ -774,6 +843,35 @@ fn handle_key(
                 _ => gtk::glib::Propagation::Proceed,
             }
         }
+    }
+}
+
+fn cycle_tool(session: &Session, backwards: bool) {
+    let mut state = session.state.borrow_mut();
+    let count = Tool::ALL.len();
+    let index = state.tool.index();
+    let next = if backwards {
+        (index + count - 1) % count
+    } else {
+        (index + 1) % count
+    };
+    state.tool = Tool::ALL[next];
+    drop(state);
+    session.area.queue_draw();
+}
+
+/// The palette slot for a number-row key, one-based on the keyboard and zero-based in PALETTE.
+fn palette_digit(key: gtk::gdk::Key) -> Option<usize> {
+    match key {
+        gtk::gdk::Key::_1 => Some(0),
+        gtk::gdk::Key::_2 => Some(1),
+        gtk::gdk::Key::_3 => Some(2),
+        gtk::gdk::Key::_4 => Some(3),
+        gtk::gdk::Key::_5 => Some(4),
+        gtk::gdk::Key::_6 => Some(5),
+        gtk::gdk::Key::_7 => Some(6),
+        gtk::gdk::Key::_8 => Some(7),
+        _ => None,
     }
 }
 
