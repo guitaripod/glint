@@ -171,6 +171,10 @@ struct Session {
     resize_origin: RefCell<Option<(f64, f64, Rect)>>,
     finished: RefCell<bool>,
     current_cursor: RefCell<String>,
+    hover: RefCell<Option<usize>>,
+    hover_since: RefCell<Option<std::time::Instant>>,
+    hover_alpha: std::cell::Cell<f64>,
+    tip_alpha: std::cell::Cell<f64>,
 }
 
 pub fn run(
@@ -247,6 +251,10 @@ pub fn run(
             resize_origin: RefCell::new(None),
             finished: RefCell::new(false),
             current_cursor: RefCell::new(String::new()),
+            hover: RefCell::new(None),
+            hover_since: RefCell::new(None),
+            hover_alpha: std::cell::Cell::new(0.0),
+            tip_alpha: std::cell::Cell::new(0.0),
         });
 
         build_window(&session, &outcome_for_activate);
@@ -298,7 +306,44 @@ fn build_window(session: &Rc<Session>, outcome: &Rc<RefCell<Option<Result<Option
 
     wire_pointer(session, outcome);
     wire_keyboard(session, outcome);
+    start_animation(session);
     crate::trace_stage("window-built");
+}
+
+fn start_animation(session: &Rc<Session>) {
+    let weak = Rc::downgrade(session);
+    session.area.add_tick_callback(move |area, _clock| {
+        let Some(session) = weak.upgrade() else {
+            return gtk::glib::ControlFlow::Break;
+        };
+        let now = std::time::Instant::now();
+        let hovering = session.hover.borrow().is_some();
+        let mut changed = false;
+
+        let target = if hovering { 1.0 } else { 0.0 };
+        let mut alpha = session.hover_alpha.get();
+        if (alpha - target).abs() > 0.01 {
+            alpha += (target - alpha) * 0.28;
+            session.hover_alpha.set(alpha);
+            changed = true;
+        }
+
+        let tip_target = match (*session.hover_since.borrow(), hovering) {
+            (Some(since), true) if now.duration_since(since).as_millis() > 320 => 1.0,
+            _ => 0.0,
+        };
+        let mut tip = session.tip_alpha.get();
+        if (tip - tip_target).abs() > 0.02 {
+            tip += (tip_target - tip) * 0.22;
+            session.tip_alpha.set(tip);
+            changed = true;
+        }
+
+        if changed {
+            area.queue_draw();
+        }
+        gtk::glib::ControlFlow::Continue
+    });
 }
 
 fn present(session: &Rc<Session>) {
@@ -345,6 +390,19 @@ fn wire_pointer(session: &Rc<Session>, outcome: &Rc<RefCell<Option<Result<Option
         *session_for_motion.cursor.borrow_mut() = (x, y);
         *session_for_motion.cursor_seen.borrow_mut() = true;
         update_cursor(&session_for_motion, x, y);
+        let index = session_for_motion
+            .hits
+            .borrow()
+            .iter()
+            .position(|hit| {
+                x >= hit.x && x <= hit.x + hit.width && y >= hit.y && y <= hit.y + hit.height
+            });
+        let previous = *session_for_motion.hover.borrow();
+        if previous != index {
+            *session_for_motion.hover.borrow_mut() = index;
+            *session_for_motion.hover_since.borrow_mut() =
+                index.map(|_| std::time::Instant::now());
+        }
         session_for_motion.area.queue_draw();
     });
     session.area.add_controller(motion);
@@ -817,7 +875,7 @@ fn paint(session: &Session, context: &cairo::Context, width: i32, height: i32) {
     match *session.phase.borrow() {
         Phase::Selecting => {
             if selection.is_usable() {
-                dim_outside(context, selection, width, height);
+                dim_outside(context, selection, width, height, 0.35);
                 paint_border(context, selection);
             } else {
                 context.set_source_rgba(0.0, 0.0, 0.0, 0.35);
@@ -830,7 +888,7 @@ fn paint(session: &Session, context: &cairo::Context, width: i32, height: i32) {
             }
         }
         Phase::Editing => {
-            dim_outside(context, selection, width, height);
+            dim_outside(context, selection, width, height, 0.60);
             paint_shapes(session, context, selection);
             paint_handles(context, selection);
             paint_bar(session, context, width, height, selection);
@@ -893,13 +951,28 @@ fn paint_bar(
     *session.bar.borrow_mut() = origin;
     let hits = editor::bar_hits(origin);
     let state = session.state.borrow();
-    editor::paint_bar(context, origin, &hits, &state);
+    let hover = *session.hover.borrow();
+    editor::paint_bar(context, origin, &hits, &state, hover, session.hover_alpha.get());
     drop(state);
+    if let Some(index) = hover {
+        if let Some(hit) = hits.get(index) {
+            let (name, key) = editor::tooltip(hit.action);
+            editor::paint_tooltip(
+                context,
+                hit,
+                name,
+                key,
+                origin,
+                (width, height),
+                session.tip_alpha.get(),
+            );
+        }
+    }
     *session.hits.borrow_mut() = hits;
 }
 
-fn dim_outside(context: &cairo::Context, rect: Rect, width: f64, height: f64) {
-    context.set_source_rgba(0.0, 0.0, 0.0, 0.35);
+fn dim_outside(context: &cairo::Context, rect: Rect, width: f64, height: f64, alpha: f64) {
+    context.set_source_rgba(0.0, 0.0, 0.0, alpha);
     context.rectangle(0.0, 0.0, width, rect.y);
     context.rectangle(0.0, rect.bottom(), width, height - rect.bottom());
     context.rectangle(0.0, rect.y, rect.x, rect.height);

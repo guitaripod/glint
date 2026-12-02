@@ -1,9 +1,9 @@
 use gtk::cairo;
 use std::rc::Rc;
 
-pub const BUTTON: f64 = 38.0;
-pub const GAP: f64 = 6.0;
-pub const PAD: f64 = 8.0;
+pub const BUTTON: f64 = 46.0;
+pub const GAP: f64 = 7.0;
+pub const PAD: f64 = 10.0;
 
 pub const PALETTE: [(f64, f64, f64); 8] = [
     (1.0, 0.30, 0.30),
@@ -200,7 +200,14 @@ pub fn bar_hits(origin: (f64, f64)) -> Vec<Hit> {
     hits
 }
 
-pub fn paint_bar(context: &cairo::Context, origin: (f64, f64), hits: &[Hit], state: &State) {
+pub fn paint_bar(
+    context: &cairo::Context,
+    origin: (f64, f64),
+    hits: &[Hit],
+    state: &State,
+    hover: Option<usize>,
+    hover_alpha: f64,
+) {
     let (width, height) = bar_size();
     context.save().ok();
     context.set_source_rgba(0.07, 0.07, 0.09, 0.97);
@@ -211,19 +218,124 @@ pub fn paint_bar(context: &cairo::Context, origin: (f64, f64), hits: &[Hit], sta
     rounded(context, origin.0 + 0.5, origin.1 + 0.5, width - 1.0, height - 1.0, 10.0);
     context.stroke().ok();
 
-    for hit in hits {
+    for (index, hit) in hits.iter().enumerate() {
         let active = match hit.action {
             Action::Tool(tool) => tool == state.tool,
-            Action::Color(index) => index == state.color,
+            Action::Color(color) => color == state.color,
             Action::Fill => state.filled,
             _ => false,
         };
         if active {
-            context.set_source_rgba(0.32, 0.33, 0.40, 0.95);
-            rounded(context, hit.x, hit.y, hit.width, hit.height, 7.0);
+            context.set_source_rgba(0.30, 0.31, 0.38, 0.95);
+            rounded(context, hit.x, hit.y, hit.width, hit.height, 8.0);
+            context.fill().ok();
+            context.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+            context.set_line_width(1.0);
+            rounded(context, hit.x + 0.5, hit.y + 0.5, hit.width - 1.0, hit.height - 1.0, 8.0);
+            context.stroke().ok();
+        }
+        let is_hovered = hover == Some(index);
+        if is_hovered && !active {
+            context.set_source_rgba(1.0, 1.0, 1.0, 0.09 * hover_alpha);
+            rounded(context, hit.x, hit.y, hit.width, hit.height, 8.0);
             context.fill().ok();
         }
+        let scale = 1.18 * if is_hovered { 1.0 + 0.05 * hover_alpha } else { 1.0 };
+        context.save().ok();
+        context.translate(hit.x + hit.width / 2.0, hit.y + hit.height / 2.0);
+        context.scale(scale, scale);
+        context.translate(-(hit.x + hit.width / 2.0), -(hit.y + hit.height / 2.0));
         paint_action(context, hit, state);
+        context.restore().ok();
+    }
+    context.restore().ok();
+}
+
+pub fn tooltip(
+    action: Action,
+) -> (&'static str, &'static str) {
+    match action {
+        Action::Tool(Tool::Arrow) => ("Arrow", "A"),
+        Action::Tool(Tool::Rect) => ("Rectangle", "R"),
+        Action::Tool(Tool::Ellipse) => ("Ellipse", "E"),
+        Action::Tool(Tool::Pen) => ("Pen", "P"),
+        Action::Tool(Tool::Highlighter) => ("Highlighter", "H"),
+        Action::Tool(Tool::Text) => ("Text", "T"),
+        Action::Tool(Tool::Marker) => ("Numbered marker", "N"),
+        Action::Tool(Tool::Blur) => ("Gaussian blur", "B"),
+        Action::Tool(Tool::Mosaic) => ("Mosaic", "M"),
+        Action::Color(0) => ("Red", ""),
+        Action::Color(1) => ("Orange", ""),
+        Action::Color(2) => ("Yellow", ""),
+        Action::Color(3) => ("Green", ""),
+        Action::Color(4) => ("Blue", ""),
+        Action::Color(5) => ("Purple", ""),
+        Action::Color(6) => ("White", ""),
+        Action::Color(_) => ("Black", ""),
+        Action::Narrower => ("Thinner", "["),
+        Action::Wider => ("Thicker", "]"),
+        Action::Fill => ("Filled shapes", "F"),
+        Action::Undo => ("Undo", "Ctrl+Z"),
+        Action::Redo => ("Redo", "Ctrl+Shift+Z"),
+        Action::Copy => ("Copy", "Ctrl+C"),
+        Action::Save => ("Save", "Ctrl+S"),
+        Action::Cancel => ("Discard", "Esc"),
+    }
+}
+
+pub fn paint_tooltip(
+    context: &cairo::Context,
+    hit: &Hit,
+    name: &str,
+    key: &str,
+    bar_origin: (f64, f64),
+    screen: (f64, f64),
+    alpha: f64,
+) {
+    if alpha <= 0.01 {
+        return;
+    }
+    context.save().ok();
+    context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    context.set_font_size(14.5);
+    let name_width = context.text_extents(name).map(|e| e.x_advance()).unwrap_or(0.0);
+    let key_width = if key.is_empty() {
+        0.0
+    } else {
+        context.set_font_size(12.5);
+        context.text_extents(key).map(|e| e.x_advance()).unwrap_or(0.0) + 11.0
+    };
+    let padding = 10.0;
+    let width = padding * 2.0 + name_width + key_width;
+    let height = 34.0;
+    let center = hit.x + hit.width / 2.0;
+    let mut x = center - width / 2.0;
+    x = x.clamp(8.0, (screen.0 - width - 8.0).max(8.0));
+    let y = (bar_origin.1 - height - 8.0).max(8.0);
+
+    context.push_group();
+    context.set_source_rgba(0.05, 0.05, 0.07, 0.97);
+    rounded(context, x, y, width, height, 8.0);
+    context.fill().ok();
+    context.set_source_rgba(1.0, 1.0, 1.0, 0.10);
+    context.set_line_width(1.0);
+    rounded(context, x + 0.5, y + 0.5, width - 1.0, height - 1.0, 8.0);
+    context.stroke().ok();
+
+    context.set_source_rgba(0.96, 0.97, 0.99, 1.0);
+    context.set_font_size(14.5);
+    context.move_to(x + padding, y + 22.0);
+    context.show_text(name).ok();
+    if !key.is_empty() {
+        context.set_source_rgba(0.62, 0.64, 0.70, 1.0);
+        context.set_font_size(12.5);
+        context.move_to(x + padding + name_width + 11.0, y + 22.0);
+        context.show_text(key).ok();
+    }
+    let pattern = context.pop_group().ok();
+    if let Some(pattern) = pattern {
+        context.set_source(&pattern).ok();
+        context.paint_with_alpha(alpha).ok();
     }
     context.restore().ok();
 }
@@ -232,157 +344,207 @@ fn paint_action(context: &cairo::Context, hit: &Hit, state: &State) {
     let cx = hit.x + hit.width / 2.0;
     let cy = hit.y + hit.height / 2.0;
     context.save().ok();
-    context.set_line_width(1.7);
+    context.set_line_width(1.8);
     context.set_line_cap(cairo::LineCap::Round);
     context.set_line_join(cairo::LineJoin::Round);
+    context.set_source_rgba(0.94, 0.95, 0.97, 0.88);
 
     match hit.action {
-        Action::Tool(tool) => {
-            let dim = if tool == state.tool { 1.0 } else { 0.85 };
-            context.set_source_rgba(0.94, 0.95, 0.97, dim);
-            paint_tool(context, tool, cx, cy);
-        }
+        Action::Tool(tool) => paint_tool(context, tool, cx, cy, state),
         Action::Color(index) => {
             let (r, g, b) = PALETTE[index];
             context.set_source_rgb(r, g, b);
             context.arc(cx, cy, 10.0, 0.0, std::f64::consts::TAU);
             context.fill().ok();
             if index == state.color {
-                context.set_source_rgba(1.0, 1.0, 1.0, 0.9);
+                context.set_source_rgba(1.0, 1.0, 1.0, 0.92);
+                context.set_line_width(1.6);
                 context.arc(cx, cy, 13.5, 0.0, std::f64::consts::TAU);
                 context.stroke().ok();
             }
         }
         Action::Narrower | Action::Wider => {
-            context.set_source_rgba(0.94, 0.95, 0.97, 0.85);
-            let thickness = if hit.action == Action::Narrower { 1.5 } else { 5.0 };
-            context.set_line_width(thickness);
-            context.move_to(cx - 8.0, cy);
-            context.line_to(cx + 8.0, cy);
+            let thick = if hit.action == Action::Narrower { 1.6 } else { 5.5 };
+            context.set_line_width(thick);
+            context.move_to(cx - 9.0, cy);
+            context.line_to(cx + 9.0, cy);
             context.stroke().ok();
-            context.set_line_width(1.7);
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.45);
+            context.set_line_width(1.2);
             let sign = if hit.action == Action::Narrower { -1.0 } else { 1.0 };
-            context.move_to(cx + 8.0 * sign, cy - 5.5);
-            context.line_to(cx + 8.0 * sign, cy + 5.5);
+            context.move_to(cx + 9.0 * sign, cy - 6.0);
+            context.line_to(cx + 9.0 * sign, cy + 6.0);
             context.stroke().ok();
         }
         Action::Fill => {
-            context.set_source_rgba(0.94, 0.95, 0.97, 0.85);
             context.rectangle(cx - 9.0, cy - 9.0, 18.0, 18.0);
             context.stroke().ok();
             if state.filled {
-                context.set_source_rgba(0.94, 0.95, 0.97, 0.9);
-                context.rectangle(cx - 5.0, cy - 5.0, 10.0, 10.0);
+                context.rectangle(cx - 9.0, cy - 9.0, 18.0, 18.0);
+                context.set_source_rgba(0.94, 0.95, 0.97, 0.85);
+                context.fill().ok();
+            } else {
+                context.move_to(cx - 9.0, cy + 9.0);
+                context.line_to(cx + 9.0, cy - 9.0);
+                context.line_to(cx + 9.0, cy + 9.0);
+                context.close_path();
+                context.set_source_rgba(0.94, 0.95, 0.97, 0.5);
                 context.fill().ok();
             }
         }
         Action::Undo | Action::Redo => {
-            context.set_source_rgba(0.94, 0.95, 0.97, 0.85);
             let direction = if hit.action == Action::Undo { 1.0 } else { -1.0 };
-            context.arc(cx, cy + 2.0, 8.5, std::f64::consts::PI, std::f64::consts::TAU);
+            context.arc(cx, cy + 3.0, 8.5, std::f64::consts::PI, std::f64::consts::TAU);
             context.stroke().ok();
-            context.move_to(cx - 8.5 * direction, cy + 2.0);
-            context.line_to(cx - 3.0 * direction, cy + 2.0);
-            context.line_to(cx - 3.0 * direction, cy - 2.5);
-            context.stroke().ok();
+            let tip = (cx - 8.5 * direction, cy + 3.0);
+            context.move_to(tip.0, tip.1 - 4.0);
+            context.line_to(tip.0 - 4.0 * direction, tip.1 + 1.0);
+            context.line_to(tip.0 + 0.5 * direction, tip.1 + 4.5);
+            context.close_path();
+            context.fill().ok();
         }
         Action::Copy => {
-            context.set_source_rgba(0.94, 0.95, 0.97, 0.85);
-            context.rectangle(cx - 9.0, cy - 9.0, 12.0, 14.0);
-            context.stroke().ok();
-            context.rectangle(cx - 3.0, cy - 3.0, 12.0, 14.0);
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.35);
+            rounded(context, cx - 10.0, cy - 10.0, 12.0, 15.0, 2.0);
+            context.fill().ok();
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.9);
+            context.set_line_width(1.8);
+            rounded(context, cx - 3.0, cy - 4.0, 12.0, 15.0, 2.0);
             context.stroke().ok();
         }
         Action::Save => {
-            context.set_source_rgba(0.94, 0.95, 0.97, 0.85);
+            context.set_line_width(1.8);
             context.move_to(cx, cy - 10.0);
-            context.line_to(cx, cy + 3.0);
+            context.line_to(cx, cy + 2.0);
             context.stroke().ok();
-            context.move_to(cx - 5.5, cy - 2.0);
-            context.line_to(cx, cy + 3.0);
-            context.line_to(cx + 5.5, cy - 2.0);
+            context.move_to(cx - 5.0, cy - 3.0);
+            context.line_to(cx, cy + 2.5);
+            context.line_to(cx + 5.0, cy - 3.0);
             context.stroke().ok();
-            context.move_to(cx - 10.0, cy + 9.0);
-            context.line_to(cx + 10.0, cy + 9.0);
+            context.move_to(cx - 9.0, cy + 6.0);
+            context.line_to(cx - 9.0, cy + 9.5);
+            context.line_to(cx + 9.0, cy + 9.5);
+            context.line_to(cx + 9.0, cy + 6.0);
             context.stroke().ok();
         }
         Action::Cancel => {
-            context.set_source_rgba(0.95, 0.45, 0.45, 0.95);
-            context.move_to(cx - 7.0, cy - 7.0);
-            context.line_to(cx + 7.0, cy + 7.0);
-            context.move_to(cx + 7.0, cy - 7.0);
-            context.line_to(cx - 7.0, cy + 7.0);
+            context.set_source_rgba(0.95, 0.47, 0.47, 0.95);
+            context.set_line_width(2.0);
+            context.move_to(cx - 6.5, cy - 6.5);
+            context.line_to(cx + 6.5, cy + 6.5);
+            context.move_to(cx + 6.5, cy - 6.5);
+            context.line_to(cx - 6.5, cy + 6.5);
             context.stroke().ok();
         }
     }
     context.restore().ok();
 }
 
-fn paint_tool(context: &cairo::Context, tool: Tool, cx: f64, cy: f64) {
+fn paint_tool(context: &cairo::Context, tool: Tool, cx: f64, cy: f64, state: &State) {
+    let active = tool == state.tool;
+    context.set_source_rgba(0.94, 0.95, 0.97, if active { 1.0 } else { 0.86 });
     match tool {
         Tool::Arrow => {
-            context.move_to(cx - 10.0, cy + 9.0);
-            context.line_to(cx + 9.0, cy - 9.0);
+            context.set_line_width(2.0);
+            context.move_to(cx - 9.5, cy + 9.0);
+            context.line_to(cx + 6.5, cy - 6.5);
             context.stroke().ok();
-            context.move_to(cx + 1.5, cy - 9.0);
-            context.line_to(cx + 9.0, cy - 9.0);
-            context.line_to(cx + 9.0, cy - 1.5);
-            context.stroke().ok();
+            context.move_to(cx + 9.5, cy - 9.5);
+            context.line_to(cx + 2.0, cy - 8.4);
+            context.line_to(cx + 8.4, cy - 2.0);
+            context.close_path();
+            context.fill().ok();
         }
         Tool::Rect => {
-            context.rectangle(cx - 10.0, cy - 8.0, 20.0, 16.0);
+            context.set_line_width(1.8);
+            rounded(context, cx - 9.5, cy - 7.5, 19.0, 15.0, 2.5);
             context.stroke().ok();
         }
         Tool::Ellipse => {
-            context.arc(cx, cy, 9.0, 0.0, std::f64::consts::TAU);
+            context.set_line_width(1.8);
+            context.save().ok();
+            context.translate(cx, cy);
+            context.scale(9.5, 7.5);
+            context.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+            context.restore().ok();
             context.stroke().ok();
         }
         Tool::Pen => {
-            context.move_to(cx - 10.0, cy + 9.0);
-            context.curve_to(cx - 4.0, cy - 11.0, cx + 3.0, cy + 11.0, cx + 10.0, cy - 9.0);
+            context.set_line_width(2.2);
+            context.move_to(cx - 8.5, cy + 8.5);
+            context.line_to(cx + 5.5, cy - 5.5);
             context.stroke().ok();
+            context.move_to(cx + 9.5, cy - 9.5);
+            context.line_to(cx + 4.0, cy - 7.6);
+            context.line_to(cx + 7.6, cy - 4.0);
+            context.close_path();
+            context.fill().ok();
+            context.arc(cx - 8.5, cy + 8.5, 1.8, 0.0, std::f64::consts::TAU);
+            context.fill().ok();
         }
         Tool::Highlighter => {
-            context.set_line_width(6.0);
-            context.move_to(cx - 10.0, cy + 4.5);
-            context.line_to(cx + 10.0, cy - 4.5);
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.35);
+            context.set_line_width(7.0);
+            context.move_to(cx - 9.0, cy + 5.0);
+            context.line_to(cx + 7.0, cy - 5.0);
+            context.stroke().ok();
+            context.set_source_rgba(0.94, 0.95, 0.97, if active { 1.0 } else { 0.86 });
+            context.set_line_width(1.8);
+            context.move_to(cx - 6.0, cy + 8.5);
+            context.line_to(cx + 9.0, cy - 1.0);
+            context.stroke().ok();
+            context.move_to(cx - 2.0, cy + 3.0);
+            context.line_to(cx + 4.0, cy + 8.5);
             context.stroke().ok();
         }
         Tool::Text => {
-            context.move_to(cx - 8.0, cy - 9.0);
-            context.line_to(cx + 8.0, cy - 9.0);
-            context.move_to(cx, cy - 9.0);
-            context.line_to(cx, cy + 9.0);
+            context.set_line_width(2.0);
+            context.move_to(cx - 8.0, cy - 8.0);
+            context.line_to(cx + 8.0, cy - 8.0);
+            context.move_to(cx, cy - 8.0);
+            context.line_to(cx, cy + 8.0);
+            context.move_to(cx - 4.0, cy + 8.0);
+            context.line_to(cx + 4.0, cy + 8.0);
             context.stroke().ok();
         }
         Tool::Marker => {
             context.arc(cx, cy, 9.0, 0.0, std::f64::consts::TAU);
-            context.stroke().ok();
+            context.fill().ok();
+            context.set_source_rgb(0.05, 0.05, 0.07);
             context.set_font_size(12.0);
             context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
             context.move_to(cx - 3.5, cy + 4.5);
             context.show_text("1").ok();
         }
         Tool::Blur => {
-            context.arc(cx, cy, 9.5, 0.0, std::f64::consts::TAU);
-            context.stroke().ok();
-            context.arc(cx, cy, 5.0, 0.0, std::f64::consts::TAU);
-            context.stroke().ok();
-            context.arc(cx, cy, 1.5, 0.0, std::f64::consts::TAU);
+            let soft = cairo::RadialGradient::new(cx - 1.0, cy, 0.5, cx - 1.0, cy, 9.5);
+            soft.add_color_stop_rgba(0.0, 0.94, 0.95, 0.97, 1.0);
+            soft.add_color_stop_rgba(0.45, 0.94, 0.95, 0.97, 0.55);
+            soft.add_color_stop_rgba(1.0, 0.94, 0.95, 0.97, 0.0);
+            context.set_source(&soft).ok();
+            context.arc(cx - 1.0, cy, 9.5, 0.0, std::f64::consts::TAU);
             context.fill().ok();
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.30);
+            context.set_line_width(1.1);
+            context.arc(cx - 1.0, cy, 9.5, 0.0, std::f64::consts::TAU);
+            context.stroke().ok();
         }
         Tool::Mosaic => {
-            context.rectangle(cx - 9.0, cy - 9.0, 18.0, 18.0);
-            context.stroke().ok();
-            context.move_to(cx - 3.0, cy - 9.0);
-            context.line_to(cx - 3.0, cy + 9.0);
-            context.move_to(cx + 3.0, cy - 9.0);
-            context.line_to(cx + 3.0, cy + 9.0);
-            context.move_to(cx - 9.0, cy - 3.0);
-            context.line_to(cx + 9.0, cy - 3.0);
-            context.move_to(cx - 9.0, cy + 3.0);
-            context.line_to(cx + 9.0, cy + 3.0);
-            context.stroke().ok();
+            context.set_line_width(1.7);
+            for (dx, dy, filled) in [
+                (-9.5, -9.5, true),
+                (0.5, -9.5, false),
+                (-9.5, 0.5, false),
+                (0.5, 0.5, true),
+            ] {
+                let rect = (cx + dx, cy + dy, 9.0, 9.0);
+                context.rectangle(rect.0, rect.1, rect.2, rect.3);
+                if filled {
+                    context.fill().ok();
+                } else {
+                    context.stroke().ok();
+                }
+            }
         }
     }
 }

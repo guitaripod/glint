@@ -60,7 +60,8 @@ toolbar next to it. The crop is resizable: drag any edge or corner.
 
 Eight colours, stroke width `[` `]`, filled shapes `F`, `Ctrl+Z` / `Ctrl+Shift+Z`
 undo and redo. `Ctrl+C` copies, `Ctrl+S` saves, `Enter` does both, `Esc` or a right
-click throws the capture away.
+click throws the capture away. The bar is hoverable: buttons lift and name themselves
+with their shortcut after a moment, everything outside the crop dims to 60 %.
 
 Blur is a separable Gaussian (three box passes) computed once at native resolution
 and cached as a patch, so painting stays a blit; the mosaic samples the frozen frame,
