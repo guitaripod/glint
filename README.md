@@ -63,7 +63,7 @@ maximum scale of the whole session, which would blur a 100 % output by 2×.
 Arch (AUR):
 
 ```
-yay -S glint
+yay -S glint-shot
 ```
 
 Any distribution, from crates.io (`cargo install glint-shot` installs the `glint`
