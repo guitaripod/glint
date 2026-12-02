@@ -39,8 +39,11 @@ floating toolbar next to it. The crop is resizable from any edge or corner.
 | ✎ | pen | `P` | ▦ | mosaic | `M` |
 | ▬ | highlighter | `H` | | | |
 
-Eight colours, stroke width `[` `]`, filled shapes `F`, `Ctrl+Z` / `Ctrl+Shift+Z`
-undo and redo. `Ctrl+C` copies, `Ctrl+S` saves, `Enter` does both, `Esc` or a right
+Eight colours, filled shapes `F`, `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo. `[` and `]`
+step the active tool's size, and the bar shows the value: stroke thickness for the
+drawing tools, blur strength from 4 to 50 px, mosaic block from 6 to 28 px. Each tool
+remembers its own level, disabled buttons dim, and hovering names the tool with its
+current value. `Ctrl+C` copies, `Ctrl+S` saves, `Enter` does both, `Esc` or a right
 click throws the capture away. Hover a button and it lifts, then names itself with its
 shortcut.
 

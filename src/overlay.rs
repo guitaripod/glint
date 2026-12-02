@@ -743,16 +743,12 @@ fn handle_key(
                     gtk::glib::Propagation::Stop
                 }
                 gtk::gdk::Key::bracketleft => {
-                    let mut state = session.state.borrow_mut();
-                    state.width = (state.width - 1.0).max(1.0);
-                    drop(state);
+                    session.state.borrow_mut().step(-1);
                     session.area.queue_draw();
                     gtk::glib::Propagation::Stop
                 }
                 gtk::gdk::Key::bracketright => {
-                    let mut state = session.state.borrow_mut();
-                    state.width = (state.width + 1.0).min(24.0);
-                    drop(state);
+                    session.state.borrow_mut().step(1);
                     session.area.queue_draw();
                     gtk::glib::Propagation::Stop
                 }
@@ -766,7 +762,7 @@ fn commit_text(state: &mut State) {
     if let Some((text, at)) = state.text.take() {
         if !text.trim().is_empty() {
             let color = state.color;
-            let width = state.width;
+            let width = state.size(editor::Tool::Text);
             state.commit(editor::Annotation {
                 shape: editor::Shape::Text { at, text },
                 color,
@@ -791,8 +787,9 @@ fn handle_click(
         match action {
             Action::Tool(tool) => state.tool = tool,
             Action::Color(index) => state.color = index,
-            Action::Narrower => state.width = (state.width - 1.0).max(1.0),
-            Action::Wider => state.width = (state.width + 1.0).min(24.0),
+            Action::SizeDown => state.step(-1),
+            Action::SizeUp => state.step(1),
+            Action::Level => {}
             Action::Fill => state.filled = !state.filled,
             Action::Undo => state.undo(),
             Action::Redo => state.redo(),
@@ -832,7 +829,7 @@ fn handle_click(
             state.markers += 1;
             let number = state.markers;
             let color = state.color;
-            let width = state.width;
+            let width = state.size(editor::Tool::Marker);
             state.commit(editor::Annotation {
                 shape: editor::Shape::Marker { at, number },
                 color,
@@ -906,7 +903,13 @@ fn paint_shapes(session: &Session, context: &cairo::Context, selection: Rect) {
     let state = session.state.borrow();
     let shapes: Vec<editor::Annotation> = state.drawing().cloned().collect();
     if let Some((text, at)) = state.text.as_ref() {
-        paint_text_caret(context, text, *at, state.width, state.color);
+        paint_text_caret(
+            context,
+            text,
+            *at,
+            state.size(editor::Tool::Text),
+            state.color,
+        );
     }
     drop(state);
     editor::paint_shapes(context, &shapes, 1.0, (0.0, 0.0));
@@ -956,12 +959,15 @@ fn paint_bar(
     drop(state);
     if let Some(index) = hover {
         if let Some(hit) = hits.get(index) {
-            let (name, key) = editor::tooltip(hit.action);
+            let state = session.state.borrow();
+            let (name, key, detail) = editor::tooltip(hit.action, &state);
+            drop(state);
             editor::paint_tooltip(
                 context,
                 hit,
                 name,
                 key,
+                &detail,
                 origin,
                 (width, height),
                 session.tip_alpha.get(),

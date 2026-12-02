@@ -124,14 +124,13 @@ fn main() {
     let mut state = editor::State::new();
     state.tool = editor::Tool::Blur;
     state.color = 0;
-    state.width = 5.0;
     state.commit(editor::Annotation {
         shape: editor::Shape::Arrow {
             from: (430.0, 700.0),
             to: (560.0, 975.0),
         },
         color: 0,
-        width: 5.0,
+        width: state.size(editor::Tool::Arrow),
     });
     state.commit(editor::Annotation {
         shape: editor::Shape::Blur {
@@ -140,7 +139,7 @@ fn main() {
             patch: blur,
         },
         color: 0,
-        width: 22.0,
+        width: state.size(editor::Tool::Blur),
     });
     state.commit(editor::Annotation {
         shape: editor::Shape::Text {
@@ -148,7 +147,7 @@ fn main() {
             text: "ships today".to_string(),
         },
         color: 3,
-        width: 5.0,
+        width: state.size(editor::Tool::Text),
     });
     state.markers = 1;
     state.commit(editor::Annotation {
@@ -157,7 +156,7 @@ fn main() {
             number: 1,
         },
         color: 3,
-        width: 5.0,
+        width: state.size(editor::Tool::Marker),
     });
 
     let crop = (250.0, 150.0, 1560.0, 980.0);
@@ -216,12 +215,13 @@ fn main() {
     editor::paint_bar(&context, origin, &hits, &state, hover, 1.0);
     if let Some(index) = hover {
         let hit = &hits[index];
-        let (name, key) = editor::tooltip(hit.action);
+        let (name, key, detail) = editor::tooltip(hit.action, &state);
         editor::paint_tooltip(
             &context,
             hit,
             name,
             key,
+            &detail,
             origin,
             (LOGICAL_WIDTH, LOGICAL_HEIGHT),
             1.0,

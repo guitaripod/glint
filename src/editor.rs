@@ -29,7 +29,39 @@ pub enum Tool {
     Mosaic,
 }
 
+pub const STROKE_LEVELS: [f64; 8] = [1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0, 16.0];
+pub const BLUR_LEVELS: [f64; 6] = [4.0, 8.0, 14.0, 22.0, 34.0, 50.0];
+pub const MOSAIC_LEVELS: [f64; 5] = [6.0, 10.0, 14.0, 20.0, 28.0];
+
 impl Tool {
+    pub fn index(self) -> usize {
+        Self::ALL.iter().position(|item| *item == self).unwrap_or(0)
+    }
+
+    pub fn levels(self) -> &'static [f64] {
+        match self {
+            Tool::Blur => &BLUR_LEVELS,
+            Tool::Mosaic => &MOSAIC_LEVELS,
+            _ => &STROKE_LEVELS,
+        }
+    }
+
+    pub fn default_level(self) -> usize {
+        match self {
+            Tool::Blur => 3,
+            Tool::Mosaic => 1,
+            _ => 3,
+        }
+    }
+
+    pub fn parameter(self) -> &'static str {
+        match self {
+            Tool::Blur => "strength",
+            Tool::Mosaic => "block",
+            _ => "thickness",
+        }
+    }
+
     pub const ALL: [Tool; 9] = [
         Tool::Arrow,
         Tool::Rect,
@@ -47,8 +79,9 @@ impl Tool {
 pub enum Action {
     Tool(Tool),
     Color(usize),
-    Narrower,
-    Wider,
+    SizeDown,
+    SizeUp,
+    Level,
     Fill,
     Undo,
     Redo,
@@ -116,7 +149,7 @@ pub struct Annotation {
 pub struct State {
     pub tool: Tool,
     pub color: usize,
-    pub width: f64,
+    pub levels: [usize; 9],
     pub filled: bool,
     pub shapes: Vec<Annotation>,
     pub redo: Vec<Annotation>,
@@ -130,7 +163,17 @@ impl State {
         Self {
             tool: Tool::Arrow,
             color: 0,
-            width: 4.0,
+            levels: [
+                Tool::Arrow.default_level(),
+                Tool::Rect.default_level(),
+                Tool::Ellipse.default_level(),
+                Tool::Pen.default_level(),
+                Tool::Highlighter.default_level(),
+                Tool::Text.default_level(),
+                Tool::Marker.default_level(),
+                Tool::Blur.default_level(),
+                Tool::Mosaic.default_level(),
+            ],
             filled: false,
             shapes: Vec::new(),
             redo: Vec::new(),
@@ -160,13 +203,39 @@ impl State {
     pub fn drawing(&self) -> impl Iterator<Item = &Annotation> {
         self.shapes.iter().chain(self.draft.iter())
     }
+
+    pub fn size(&self, tool: Tool) -> f64 {
+        let levels = tool.levels();
+        let index = self.levels[tool.index()].min(levels.len() - 1);
+        levels[index]
+    }
+
+    pub fn level(&self, tool: Tool) -> usize {
+        self.levels[tool.index()].min(tool.levels().len() - 1)
+    }
+
+    pub fn step(&mut self, delta: i32) {
+        let tool = self.tool;
+        let count = tool.levels().len() as i32;
+        let next = (self.level(tool) as i32 + delta).clamp(0, count - 1);
+        self.levels[tool.index()] = next as usize;
+    }
+
+    pub fn can_undo(&self) -> bool {
+        !self.shapes.is_empty()
+    }
+
+    pub fn can_redo(&self) -> bool {
+        !self.redo.is_empty()
+    }
 }
 
 fn actions() -> Vec<Action> {
     let mut list: Vec<Action> = Tool::ALL.iter().map(|tool| Action::Tool(*tool)).collect();
     list.extend((0..PALETTE.len()).map(Action::Color));
-    list.push(Action::Narrower);
-    list.push(Action::Wider);
+    list.push(Action::SizeDown);
+    list.push(Action::Level);
+    list.push(Action::SizeUp);
     list.push(Action::Fill);
     list.push(Action::Undo);
     list.push(Action::Redo);
@@ -225,6 +294,11 @@ pub fn paint_bar(
             Action::Fill => state.filled,
             _ => false,
         };
+        let enabled = match hit.action {
+            Action::Undo => state.can_undo(),
+            Action::Redo => state.can_redo(),
+            _ => true,
+        };
         if active {
             context.set_source_rgba(0.30, 0.31, 0.38, 0.95);
             rounded(context, hit.x, hit.y, hit.width, hit.height, 8.0);
@@ -242,10 +316,17 @@ pub fn paint_bar(
         }
         let scale = 1.18 * if is_hovered { 1.0 + 0.05 * hover_alpha } else { 1.0 };
         context.save().ok();
+        if !enabled {
+            context.push_group();
+        }
         context.translate(hit.x + hit.width / 2.0, hit.y + hit.height / 2.0);
         context.scale(scale, scale);
         context.translate(-(hit.x + hit.width / 2.0), -(hit.y + hit.height / 2.0));
         paint_action(context, hit, state);
+        if !enabled {
+            context.pop_group_to_source().ok();
+            context.paint_with_alpha(0.32).ok();
+        }
         context.restore().ok();
     }
     context.restore().ok();
@@ -253,7 +334,55 @@ pub fn paint_bar(
 
 pub fn tooltip(
     action: Action,
-) -> (&'static str, &'static str) {
+    state: &State,
+) -> (&'static str, &'static str, String) {
+    let parameter = match action {
+        Action::Tool(tool) => {
+            let value = state.size(tool);
+            format!(
+                "{} {} px · {}/{}",
+                tool.parameter(),
+                value.round(),
+                state.level(tool) + 1,
+                tool.levels().len()
+            )
+        }
+        Action::SizeDown | Action::SizeUp | Action::Level => {
+            let tool = state.tool;
+            let value = state.size(tool);
+            format!(
+                "{} {} px · {}/{}",
+                tool.parameter(),
+                value.round(),
+                state.level(tool) + 1,
+                tool.levels().len()
+            )
+        }
+        Action::Fill => {
+            if state.filled {
+                "on".to_string()
+            } else {
+                "off".to_string()
+            }
+        }
+        Action::Undo if !state.can_undo() => "nothing to undo".to_string(),
+        Action::Redo if !state.can_redo() => "nothing to redo".to_string(),
+        Action::Color(index) => {
+            let (r, g, b) = PALETTE[index];
+            format!(
+                "#{:02X}{:02X}{:02X}",
+                (r * 255.0).round() as u8,
+                (g * 255.0).round() as u8,
+                (b * 255.0).round() as u8
+            )
+        }
+        _ => String::new(),
+    };
+    let (name, key) = label(action);
+    (name, key, parameter)
+}
+
+fn label(action: Action) -> (&'static str, &'static str) {
     match action {
         Action::Tool(Tool::Arrow) => ("Arrow", "A"),
         Action::Tool(Tool::Rect) => ("Rectangle", "R"),
@@ -272,8 +401,9 @@ pub fn tooltip(
         Action::Color(5) => ("Purple", ""),
         Action::Color(6) => ("White", ""),
         Action::Color(_) => ("Black", ""),
-        Action::Narrower => ("Thinner", "["),
-        Action::Wider => ("Thicker", "]"),
+        Action::SizeDown => ("Smaller", "["),
+        Action::SizeUp => ("Larger", "]"),
+        Action::Level => ("Size", "["),
         Action::Fill => ("Filled shapes", "F"),
         Action::Undo => ("Undo", "Ctrl+Z"),
         Action::Redo => ("Redo", "Ctrl+Shift+Z"),
@@ -288,6 +418,7 @@ pub fn paint_tooltip(
     hit: &Hit,
     name: &str,
     key: &str,
+    detail: &str,
     bar_origin: (f64, f64),
     screen: (f64, f64),
     alpha: f64,
@@ -302,35 +433,57 @@ pub fn paint_tooltip(
     let key_width = if key.is_empty() {
         0.0
     } else {
-        context.set_font_size(12.5);
+        context.set_font_size(12.0);
         context.text_extents(key).map(|e| e.x_advance()).unwrap_or(0.0) + 11.0
     };
-    let padding = 10.0;
-    let width = padding * 2.0 + name_width + key_width;
-    let height = 34.0;
+    let detail_width = if detail.is_empty() {
+        0.0
+    } else {
+        context.set_font_size(12.5);
+        context.text_extents(detail).map(|e| e.x_advance()).unwrap_or(0.0)
+    };
+    let padding = 11.0;
+    let width = (padding * 2.0 + name_width + key_width).max(detail_width + padding * 2.0);
+    let height = if detail.is_empty() { 34.0 } else { 52.0 };
     let center = hit.x + hit.width / 2.0;
     let mut x = center - width / 2.0;
     x = x.clamp(8.0, (screen.0 - width - 8.0).max(8.0));
-    let y = (bar_origin.1 - height - 8.0).max(8.0);
+    let y = (bar_origin.1 - height - 10.0).max(8.0);
 
     context.push_group();
     context.set_source_rgba(0.05, 0.05, 0.07, 0.97);
-    rounded(context, x, y, width, height, 8.0);
+    rounded(context, x, y, width, height, 9.0);
     context.fill().ok();
     context.set_source_rgba(1.0, 1.0, 1.0, 0.10);
     context.set_line_width(1.0);
-    rounded(context, x + 0.5, y + 0.5, width - 1.0, height - 1.0, 8.0);
+    rounded(context, x + 0.5, y + 0.5, width - 1.0, height - 1.0, 9.0);
     context.stroke().ok();
+
+    let tail_x = center.clamp(x + 12.0, x + width - 12.0);
+    context.move_to(tail_x - 6.0, y + height);
+    context.line_to(tail_x, y + height + 6.0);
+    context.line_to(tail_x + 6.0, y + height);
+    context.close_path();
+    context.fill().ok();
 
     context.set_source_rgba(0.96, 0.97, 0.99, 1.0);
     context.set_font_size(14.5);
-    context.move_to(x + padding, y + 22.0);
+    context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+    context.move_to(x + padding, y + (if detail.is_empty() { 22.0 } else { 21.0 }));
     context.show_text(name).ok();
     if !key.is_empty() {
         context.set_source_rgba(0.62, 0.64, 0.70, 1.0);
-        context.set_font_size(12.5);
-        context.move_to(x + padding + name_width + 11.0, y + 22.0);
+        context.set_font_size(12.0);
+        context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        context.move_to(x + width - padding - key_width + 11.0, y + (if detail.is_empty() { 22.0 } else { 21.0 }));
         context.show_text(key).ok();
+    }
+    if !detail.is_empty() {
+        context.set_source_rgba(0.66, 0.68, 0.74, 1.0);
+        context.set_font_size(12.5);
+        context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        context.move_to(x + padding, y + 39.0);
+        context.show_text(detail).ok();
     }
     let pattern = context.pop_group().ok();
     if let Some(pattern) = pattern {
@@ -363,18 +516,33 @@ fn paint_action(context: &cairo::Context, hit: &Hit, state: &State) {
                 context.stroke().ok();
             }
         }
-        Action::Narrower | Action::Wider => {
-            let thick = if hit.action == Action::Narrower { 1.6 } else { 5.5 };
-            context.set_line_width(thick);
-            context.move_to(cx - 9.0, cy);
-            context.line_to(cx + 9.0, cy);
+        Action::SizeDown | Action::SizeUp => {
+            context.set_line_width(2.2);
+            context.move_to(cx - 7.5, cy);
+            context.line_to(cx + 7.5, cy);
             context.stroke().ok();
-            context.set_source_rgba(0.94, 0.95, 0.97, 0.45);
-            context.set_line_width(1.2);
-            let sign = if hit.action == Action::Narrower { -1.0 } else { 1.0 };
-            context.move_to(cx + 9.0 * sign, cy - 6.0);
-            context.line_to(cx + 9.0 * sign, cy + 6.0);
-            context.stroke().ok();
+            if hit.action == Action::SizeUp {
+                context.move_to(cx, cy - 7.5);
+                context.line_to(cx, cy + 7.5);
+                context.stroke().ok();
+            }
+        }
+        Action::Level => {
+            let value = format!("{}", state.size(state.tool).round());
+            context.set_font_size(14.5);
+            context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+            let value_width = context.text_extents(&value).map(|e| e.x_advance()).unwrap_or(0.0);
+            context.set_font_size(9.5);
+            let unit_width = context.text_extents("px").map(|e| e.x_advance()).unwrap_or(0.0);
+            let total = value_width + unit_width + 2.0;
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.92);
+            context.set_font_size(14.5);
+            context.move_to(cx - total / 2.0, cy + 5.0);
+            context.show_text(&value).ok();
+            context.set_source_rgba(0.62, 0.64, 0.70, 0.9);
+            context.set_font_size(9.5);
+            context.move_to(cx - total / 2.0 + value_width + 2.0, cy + 5.0);
+            context.show_text("px").ok();
         }
         Action::Fill => {
             context.rectangle(cx - 9.0, cy - 9.0, 18.0, 18.0);
@@ -723,7 +891,7 @@ pub fn hit_test(hits: &[Hit], x: f64, y: f64) -> Option<Action> {
 }
 
 pub fn start_shape(tool: Tool, at: (f64, f64), state: &mut State) -> Option<Annotation> {
-    let width = state.width;
+    let width = state.size(tool);
     let color = state.color;
     let shape = match tool {
         Tool::Arrow => Shape::Arrow {
@@ -802,7 +970,7 @@ pub fn resolve_effect(annotation: &mut Annotation, image: &crate::kwin::Image, f
             }
         }
         Shape::Mosaic { from, to, patch } if patch.is_none() => {
-            if let Some(result) = crate::fx::mosaic(image, factor, *from, *to, 10.0) {
+            if let Some(result) = crate::fx::mosaic(image, factor, *from, *to, annotation.width) {
                 *patch = crate::fx::surface(&result).map(Rc::new);
             }
         }
@@ -830,4 +998,55 @@ pub fn finish_shape(annotation: Annotation) -> Option<Annotation> {
         _ => {}
     }
     Some(annotation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{State, Tool};
+
+    #[test]
+    fn size_levels_step_and_clamp() {
+        let mut state = State::new();
+        state.tool = Tool::Blur;
+        assert_eq!(state.size(Tool::Blur), 22.0);
+        for _ in 0..4 {
+            state.step(1);
+        }
+        assert_eq!(state.size(Tool::Blur), 50.0);
+        assert_eq!(state.level(Tool::Blur), 5);
+        state.step(1);
+        assert_eq!(state.size(Tool::Blur), 50.0);
+    }
+
+    #[test]
+    fn every_tool_keeps_its_own_level() {
+        let mut state = State::new();
+        state.tool = Tool::Blur;
+        state.step(-1);
+        state.tool = Tool::Arrow;
+        state.step(-1);
+        state.step(-1);
+        assert_eq!(state.size(Tool::Arrow), 2.0);
+        assert_eq!(state.size(Tool::Blur), 14.0);
+        assert_eq!(state.size(Tool::Mosaic), 10.0);
+    }
+
+    #[test]
+    fn undo_and_redo_report_state() {
+        let mut state = State::new();
+        assert!(!state.can_undo());
+        assert!(!state.can_redo());
+        state.shapes.push(super::Annotation {
+            shape: super::Shape::Marker {
+                at: (0.0, 0.0),
+                number: 1,
+            },
+            color: 0,
+            width: 4.0,
+        });
+        assert!(state.can_undo());
+        state.undo();
+        assert!(!state.can_undo());
+        assert!(state.can_redo());
+    }
 }
