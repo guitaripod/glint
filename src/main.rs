@@ -1,4 +1,5 @@
 mod editor;
+mod fx;
 mod kwin;
 mod overlay;
 mod pipeline;
@@ -88,12 +89,12 @@ fn capture_region(options: Options) -> Result<()> {
         let _ = sender.send(prepared);
     });
 
-    let Some(edited) = overlay::run(APPLICATION_ID, receiver)? else {
+    let Some((edited, copy, save)) = overlay::run(APPLICATION_ID, receiver)? else {
         trace_stage("cancelled");
         return Ok(());
     };
     trace_stage("edited");
-    deliver(edited, &options, started.elapsed())
+    deliver(edited, &options, started.elapsed(), copy, save)
 }
 
 fn capture_preset(options: Options, target: Target, native: bool) -> Result<()> {
@@ -102,10 +103,22 @@ fn capture_preset(options: Options, target: Target, native: bool) -> Result<()> 
     trace_stage("bus-connected");
     let capture_started = Instant::now();
     let image = client.capture(target, native, options.cursor)?;
-    deliver(image, &options, capture_started.elapsed())
+    deliver(
+        image,
+        &options,
+        capture_started.elapsed(),
+        options.copy,
+        options.save,
+    )
 }
 
-fn deliver(image: Image, options: &Options, capture: std::time::Duration) -> Result<()> {
+fn deliver(
+    image: Image,
+    options: &Options,
+    capture: std::time::Duration,
+    copy: bool,
+    save: bool,
+) -> Result<()> {
     let encode_started = Instant::now();
     let png = pipeline::encode_png(&image)?;
     let encode = encode_started.elapsed();
@@ -116,14 +129,14 @@ fn deliver(image: Image, options: &Options, capture: std::time::Duration) -> Res
     }
 
     let mut saved_path = None;
-    if options.save {
+    if save {
         let path = options.output.clone().unwrap_or_else(pipeline::default_path);
         pipeline::save(&png, &path)?;
         saved_path = Some(path);
         trace_stage("saved");
     }
 
-    if options.copy {
+    if copy {
         pipeline::copy_to_clipboard(&png)?;
         trace_stage("clipboard");
     }

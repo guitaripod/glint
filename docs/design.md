@@ -153,8 +153,10 @@ renderer. Read the two numbers together and the frozen-frame design follows.
 ## Roadmap
 
 1. Region capture, copy, save, notify (this commit).
-2. Inline annotation on the captured frame: arrow, rect, ellipse, pen, highlighter,
-   text, numbered marker, mosaic. Same overlay window, shrunk to the selection.
+2. Done in 0.2.0: the selection opens an in-place editor on the frozen frame with
+   resizable crop, arrow, rect, ellipse, pen, highlighter, text, marker, separable
+   Gaussian blur (cached as a patch) and mosaic, eight colours, undo/redo, and
+   explicit copy/save.
 3. Selection across outputs, stitched per output at its own scale.
 4. Window snap while dragging (`org.kde.KWin /KWin queryWindowInfo`).
 5. Pixel magnifier and colour readout, straight from the frozen frame.

@@ -1,18 +1,20 @@
 use gtk::cairo;
-use std::collections::HashMap;
+use std::rc::Rc;
 
-pub const PALETTE: [(f64, f64, f64); 6] = [
+pub const BUTTON: f64 = 38.0;
+pub const GAP: f64 = 6.0;
+pub const PAD: f64 = 8.0;
+
+pub const PALETTE: [(f64, f64, f64); 8] = [
     (1.0, 0.30, 0.30),
     (1.0, 0.65, 0.24),
+    (1.0, 0.88, 0.30),
     (0.20, 0.89, 0.61),
     (0.30, 0.64, 1.0),
+    (0.72, 0.44, 1.0),
     (1.0, 1.0, 1.0),
     (0.05, 0.05, 0.07),
 ];
-
-const GLYPH_OFFSET: f64 = 25.0;
-const BUTTON: f64 = 34.0;
-const GAP: f64 = 6.0;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tool {
@@ -23,11 +25,12 @@ pub enum Tool {
     Highlighter,
     Text,
     Marker,
+    Blur,
     Mosaic,
 }
 
 impl Tool {
-    pub const ALL: [Tool; 8] = [
+    pub const ALL: [Tool; 9] = [
         Tool::Arrow,
         Tool::Rect,
         Tool::Ellipse,
@@ -35,6 +38,7 @@ impl Tool {
         Tool::Highlighter,
         Tool::Text,
         Tool::Marker,
+        Tool::Blur,
         Tool::Mosaic,
     ];
 }
@@ -45,9 +49,11 @@ pub enum Action {
     Color(usize),
     Narrower,
     Wider,
+    Fill,
     Undo,
     Redo,
-    Done,
+    Copy,
+    Save,
     Cancel,
 }
 
@@ -62,13 +68,42 @@ pub struct Hit {
 
 #[derive(Clone)]
 pub enum Shape {
-    Arrow { from: (f64, f64), to: (f64, f64) },
-    Box { from: (f64, f64), to: (f64, f64) },
-    Ellipse { from: (f64, f64), to: (f64, f64) },
-    Stroke { points: Vec<(f64, f64)>, highlighter: bool },
-    Text { at: (f64, f64), text: String },
-    Marker { at: (f64, f64), number: u32 },
-    Mosaic { from: (f64, f64), to: (f64, f64) },
+    Arrow {
+        from: (f64, f64),
+        to: (f64, f64),
+    },
+    Box {
+        from: (f64, f64),
+        to: (f64, f64),
+        filled: bool,
+    },
+    Ellipse {
+        from: (f64, f64),
+        to: (f64, f64),
+        filled: bool,
+    },
+    Stroke {
+        points: Vec<(f64, f64)>,
+        highlighter: bool,
+    },
+    Text {
+        at: (f64, f64),
+        text: String,
+    },
+    Marker {
+        at: (f64, f64),
+        number: u32,
+    },
+    Blur {
+        from: (f64, f64),
+        to: (f64, f64),
+        patch: Option<Rc<cairo::ImageSurface>>,
+    },
+    Mosaic {
+        from: (f64, f64),
+        to: (f64, f64),
+        patch: Option<Rc<cairo::ImageSurface>>,
+    },
 }
 
 #[derive(Clone)]
@@ -82,6 +117,7 @@ pub struct State {
     pub tool: Tool,
     pub color: usize,
     pub width: f64,
+    pub filled: bool,
     pub shapes: Vec<Annotation>,
     pub redo: Vec<Annotation>,
     pub draft: Option<Annotation>,
@@ -95,6 +131,7 @@ impl State {
             tool: Tool::Arrow,
             color: 0,
             width: 4.0,
+            filled: false,
             shapes: Vec::new(),
             redo: Vec::new(),
             draft: None,
@@ -125,82 +162,65 @@ impl State {
     }
 }
 
-pub const TOOLBAR_HEIGHT: f64 = BUTTON + GAP * 2.0;
-pub const MIN_WIDTH: f64 = 940.0;
+fn actions() -> Vec<Action> {
+    let mut list: Vec<Action> = Tool::ALL.iter().map(|tool| Action::Tool(*tool)).collect();
+    list.extend((0..PALETTE.len()).map(Action::Color));
+    list.push(Action::Narrower);
+    list.push(Action::Wider);
+    list.push(Action::Fill);
+    list.push(Action::Undo);
+    list.push(Action::Redo);
+    list.push(Action::Copy);
+    list.push(Action::Save);
+    list.push(Action::Cancel);
+    list
+}
 
-pub fn toolbar(width: f64, height: f64, state: &State) -> Vec<Hit> {
+pub fn bar_size() -> (f64, f64) {
+    let count = actions().len() as f64;
+    (
+        PAD * 2.0 + count * BUTTON + (count - 1.0) * GAP,
+        BUTTON + PAD * 2.0,
+    )
+}
+
+pub fn bar_hits(origin: (f64, f64)) -> Vec<Hit> {
     let mut hits = Vec::new();
-    let mut x = GLYPH_OFFSET;
-
-    for tool in Tool::ALL {
+    let mut x = origin.0 + PAD;
+    for action in actions() {
         hits.push(Hit {
             x,
-            y: height - BUTTON - GAP,
-            width: BUTTON,
-            height: BUTTON,
-            action: Action::Tool(tool),
-        });
-        x += BUTTON + GAP;
-    }
-
-    x += GAP * 2.0;
-    for (index, _) in PALETTE.iter().enumerate() {
-        hits.push(Hit {
-            x,
-            y: height - BUTTON - GAP,
-            width: BUTTON,
-            height: BUTTON,
-            action: Action::Color(index),
-        });
-        x += BUTTON + GAP;
-    }
-
-    for action in [Action::Narrower, Action::Wider, Action::Undo, Action::Redo] {
-        hits.push(Hit {
-            x,
-            y: height - BUTTON - GAP,
+            y: origin.1 + PAD,
             width: BUTTON,
             height: BUTTON,
             action,
         });
         x += BUTTON + GAP;
     }
-
-    let right = width - GLYPH_OFFSET - BUTTON;
-    hits.push(Hit {
-        x: right,
-        y: height - BUTTON - GAP,
-        width: BUTTON,
-        height: BUTTON,
-        action: Action::Done,
-    });
-    hits.push(Hit {
-        x: right - BUTTON - GAP,
-        y: height - BUTTON - GAP,
-        width: BUTTON,
-        height: BUTTON,
-        action: Action::Cancel,
-    });
-
-    let _ = state;
     hits
 }
 
-pub fn paint_toolbar(context: &cairo::Context, width: f64, height: f64, hits: &[Hit], state: &State) {
+pub fn paint_bar(context: &cairo::Context, origin: (f64, f64), hits: &[Hit], state: &State) {
+    let (width, height) = bar_size();
     context.save().ok();
-    context.set_source_rgba(0.06, 0.06, 0.08, 0.96);
-    context.rectangle(0.0, height - BUTTON - GAP * 2.0, width, BUTTON + GAP * 2.0);
+    context.set_source_rgba(0.07, 0.07, 0.09, 0.97);
+    rounded(context, origin.0, origin.1, width, height, 10.0);
     context.fill().ok();
+    context.set_source_rgba(1.0, 1.0, 1.0, 0.06);
+    context.set_line_width(1.0);
+    rounded(context, origin.0 + 0.5, origin.1 + 0.5, width - 1.0, height - 1.0, 10.0);
+    context.stroke().ok();
 
     for hit in hits {
         let active = match hit.action {
             Action::Tool(tool) => tool == state.tool,
             Action::Color(index) => index == state.color,
+            Action::Fill => state.filled,
             _ => false,
         };
         if active {
-            context.set_source_rgba(0.30, 0.30, 0.36, 0.9);
-            rounded(context, hit.x, hit.y, hit.width, hit.height, 6.0);
+            context.set_source_rgba(0.32, 0.33, 0.40, 0.95);
+            rounded(context, hit.x, hit.y, hit.width, hit.height, 7.0);
             context.fill().ok();
         }
         paint_action(context, hit, state);
@@ -212,62 +232,86 @@ fn paint_action(context: &cairo::Context, hit: &Hit, state: &State) {
     let cx = hit.x + hit.width / 2.0;
     let cy = hit.y + hit.height / 2.0;
     context.save().ok();
-    context.set_line_width(1.8);
+    context.set_line_width(1.7);
     context.set_line_cap(cairo::LineCap::Round);
     context.set_line_join(cairo::LineJoin::Round);
 
     match hit.action {
         Action::Tool(tool) => {
-            context.set_source_rgba(0.93, 0.94, 0.96, if tool == state.tool { 1.0 } else { 0.85 });
+            let dim = if tool == state.tool { 1.0 } else { 0.85 };
+            context.set_source_rgba(0.94, 0.95, 0.97, dim);
             paint_tool(context, tool, cx, cy);
         }
         Action::Color(index) => {
             let (r, g, b) = PALETTE[index];
             context.set_source_rgb(r, g, b);
-            context.arc(cx, cy, 9.0, 0.0, std::f64::consts::TAU);
+            context.arc(cx, cy, 10.0, 0.0, std::f64::consts::TAU);
             context.fill().ok();
             if index == state.color {
-                context.set_source_rgba(1.0, 1.0, 1.0, 0.85);
-                context.arc(cx, cy, 12.5, 0.0, std::f64::consts::TAU);
+                context.set_source_rgba(1.0, 1.0, 1.0, 0.9);
+                context.arc(cx, cy, 13.5, 0.0, std::f64::consts::TAU);
                 context.stroke().ok();
             }
         }
         Action::Narrower | Action::Wider => {
-            context.set_source_rgba(0.93, 0.94, 0.96, 0.85);
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.85);
             let thickness = if hit.action == Action::Narrower { 1.5 } else { 5.0 };
             context.set_line_width(thickness);
-            context.move_to(cx - 7.0, cy);
-            context.line_to(cx + 7.0, cy);
+            context.move_to(cx - 8.0, cy);
+            context.line_to(cx + 8.0, cy);
             context.stroke().ok();
-            context.set_line_width(1.8);
+            context.set_line_width(1.7);
             let sign = if hit.action == Action::Narrower { -1.0 } else { 1.0 };
-            context.move_to(cx + 7.0 * sign, cy - 5.0);
-            context.line_to(cx + 7.0 * sign, cy + 5.0);
+            context.move_to(cx + 8.0 * sign, cy - 5.5);
+            context.line_to(cx + 8.0 * sign, cy + 5.5);
             context.stroke().ok();
+        }
+        Action::Fill => {
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.85);
+            context.rectangle(cx - 9.0, cy - 9.0, 18.0, 18.0);
+            context.stroke().ok();
+            if state.filled {
+                context.set_source_rgba(0.94, 0.95, 0.97, 0.9);
+                context.rectangle(cx - 5.0, cy - 5.0, 10.0, 10.0);
+                context.fill().ok();
+            }
         }
         Action::Undo | Action::Redo => {
-            context.set_source_rgba(0.93, 0.94, 0.96, 0.85);
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.85);
             let direction = if hit.action == Action::Undo { 1.0 } else { -1.0 };
-            context.arc(cx, cy + 2.0, 8.0, std::f64::consts::PI, std::f64::consts::TAU);
+            context.arc(cx, cy + 2.0, 8.5, std::f64::consts::PI, std::f64::consts::TAU);
             context.stroke().ok();
-            context.move_to(cx - 8.0 * direction, cy + 2.0);
+            context.move_to(cx - 8.5 * direction, cy + 2.0);
             context.line_to(cx - 3.0 * direction, cy + 2.0);
-            context.line_to(cx - 3.0 * direction, cy - 2.0);
+            context.line_to(cx - 3.0 * direction, cy - 2.5);
             context.stroke().ok();
         }
-        Action::Done => {
-            context.set_source_rgba(0.20, 0.89, 0.61, 0.95);
-            context.move_to(cx - 7.0, cy);
-            context.line_to(cx - 2.0, cy + 6.0);
-            context.line_to(cx + 8.0, cy - 7.0);
+        Action::Copy => {
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.85);
+            context.rectangle(cx - 9.0, cy - 9.0, 12.0, 14.0);
+            context.stroke().ok();
+            context.rectangle(cx - 3.0, cy - 3.0, 12.0, 14.0);
+            context.stroke().ok();
+        }
+        Action::Save => {
+            context.set_source_rgba(0.94, 0.95, 0.97, 0.85);
+            context.move_to(cx, cy - 10.0);
+            context.line_to(cx, cy + 3.0);
+            context.stroke().ok();
+            context.move_to(cx - 5.5, cy - 2.0);
+            context.line_to(cx, cy + 3.0);
+            context.line_to(cx + 5.5, cy - 2.0);
+            context.stroke().ok();
+            context.move_to(cx - 10.0, cy + 9.0);
+            context.line_to(cx + 10.0, cy + 9.0);
             context.stroke().ok();
         }
         Action::Cancel => {
-            context.set_source_rgba(0.93, 0.94, 0.96, 0.85);
-            context.move_to(cx - 6.0, cy - 6.0);
-            context.line_to(cx + 6.0, cy + 6.0);
-            context.move_to(cx + 6.0, cy - 6.0);
-            context.line_to(cx - 6.0, cy + 6.0);
+            context.set_source_rgba(0.95, 0.45, 0.45, 0.95);
+            context.move_to(cx - 7.0, cy - 7.0);
+            context.line_to(cx + 7.0, cy + 7.0);
+            context.move_to(cx + 7.0, cy - 7.0);
+            context.line_to(cx - 7.0, cy + 7.0);
             context.stroke().ok();
         }
     }
@@ -277,58 +321,67 @@ fn paint_action(context: &cairo::Context, hit: &Hit, state: &State) {
 fn paint_tool(context: &cairo::Context, tool: Tool, cx: f64, cy: f64) {
     match tool {
         Tool::Arrow => {
-            context.move_to(cx - 9.0, cy + 8.0);
-            context.line_to(cx + 8.0, cy - 8.0);
+            context.move_to(cx - 10.0, cy + 9.0);
+            context.line_to(cx + 9.0, cy - 9.0);
             context.stroke().ok();
-            context.move_to(cx + 1.0, cy - 8.0);
-            context.line_to(cx + 8.0, cy - 8.0);
-            context.line_to(cx + 8.0, cy - 1.0);
+            context.move_to(cx + 1.5, cy - 9.0);
+            context.line_to(cx + 9.0, cy - 9.0);
+            context.line_to(cx + 9.0, cy - 1.5);
             context.stroke().ok();
         }
         Tool::Rect => {
-            context.rectangle(cx - 9.0, cy - 7.0, 18.0, 14.0);
+            context.rectangle(cx - 10.0, cy - 8.0, 20.0, 16.0);
             context.stroke().ok();
         }
         Tool::Ellipse => {
-            context.arc(cx, cy, 8.5, 0.0, std::f64::consts::TAU);
+            context.arc(cx, cy, 9.0, 0.0, std::f64::consts::TAU);
             context.stroke().ok();
         }
         Tool::Pen => {
-            context.move_to(cx - 9.0, cy + 8.0);
-            context.curve_to(cx - 4.0, cy - 10.0, cx + 3.0, cy + 10.0, cx + 9.0, cy - 8.0);
+            context.move_to(cx - 10.0, cy + 9.0);
+            context.curve_to(cx - 4.0, cy - 11.0, cx + 3.0, cy + 11.0, cx + 10.0, cy - 9.0);
             context.stroke().ok();
         }
         Tool::Highlighter => {
-            context.set_line_width(5.0);
-            context.move_to(cx - 9.0, cy + 4.0);
-            context.line_to(cx + 9.0, cy - 4.0);
+            context.set_line_width(6.0);
+            context.move_to(cx - 10.0, cy + 4.5);
+            context.line_to(cx + 10.0, cy - 4.5);
             context.stroke().ok();
         }
         Tool::Text => {
-            context.move_to(cx - 7.0, cy - 8.0);
-            context.line_to(cx + 7.0, cy - 8.0);
-            context.move_to(cx, cy - 8.0);
-            context.line_to(cx, cy + 8.0);
+            context.move_to(cx - 8.0, cy - 9.0);
+            context.line_to(cx + 8.0, cy - 9.0);
+            context.move_to(cx, cy - 9.0);
+            context.line_to(cx, cy + 9.0);
             context.stroke().ok();
         }
         Tool::Marker => {
-            context.arc(cx, cy, 8.0, 0.0, std::f64::consts::TAU);
+            context.arc(cx, cy, 9.0, 0.0, std::f64::consts::TAU);
             context.stroke().ok();
-            context.set_font_size(11.0);
-            context.move_to(cx - 3.0, cy + 4.0);
+            context.set_font_size(12.0);
+            context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
+            context.move_to(cx - 3.5, cy + 4.5);
             context.show_text("1").ok();
         }
-        Tool::Mosaic => {
-            context.rectangle(cx - 8.0, cy - 8.0, 16.0, 16.0);
+        Tool::Blur => {
+            context.arc(cx, cy, 9.5, 0.0, std::f64::consts::TAU);
             context.stroke().ok();
-            context.move_to(cx - 2.0, cy - 8.0);
-            context.line_to(cx - 2.0, cy + 8.0);
-            context.move_to(cx + 4.0, cy - 8.0);
-            context.line_to(cx + 4.0, cy + 8.0);
-            context.move_to(cx - 8.0, cy - 2.0);
-            context.line_to(cx + 8.0, cy - 2.0);
-            context.move_to(cx - 8.0, cy + 4.0);
-            context.line_to(cx + 8.0, cy + 4.0);
+            context.arc(cx, cy, 5.0, 0.0, std::f64::consts::TAU);
+            context.stroke().ok();
+            context.arc(cx, cy, 1.5, 0.0, std::f64::consts::TAU);
+            context.fill().ok();
+        }
+        Tool::Mosaic => {
+            context.rectangle(cx - 9.0, cy - 9.0, 18.0, 18.0);
+            context.stroke().ok();
+            context.move_to(cx - 3.0, cy - 9.0);
+            context.line_to(cx - 3.0, cy + 9.0);
+            context.move_to(cx + 3.0, cy - 9.0);
+            context.line_to(cx + 3.0, cy + 9.0);
+            context.move_to(cx - 9.0, cy - 3.0);
+            context.line_to(cx + 9.0, cy - 3.0);
+            context.move_to(cx - 9.0, cy + 3.0);
+            context.line_to(cx + 9.0, cy + 3.0);
             context.stroke().ok();
         }
     }
@@ -336,36 +389,53 @@ fn paint_tool(context: &cairo::Context, tool: Tool, cx: f64, cy: f64) {
 
 fn rounded(context: &cairo::Context, x: f64, y: f64, width: f64, height: f64, radius: f64) {
     context.new_sub_path();
-    context.arc(x + width - radius, y + radius, radius, -std::f64::consts::FRAC_PI_2, 0.0);
-    context.arc(x + width - radius, y + height - radius, radius, 0.0, std::f64::consts::FRAC_PI_2);
-    context.arc(x + radius, y + height - radius, radius, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
-    context.arc(x + radius, y + radius, radius, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+    context.arc(
+        x + width - radius,
+        y + radius,
+        radius,
+        -std::f64::consts::FRAC_PI_2,
+        0.0,
+    );
+    context.arc(
+        x + width - radius,
+        y + height - radius,
+        radius,
+        0.0,
+        std::f64::consts::FRAC_PI_2,
+    );
+    context.arc(
+        x + radius,
+        y + height - radius,
+        radius,
+        std::f64::consts::FRAC_PI_2,
+        std::f64::consts::PI,
+    );
+    context.arc(
+        x + radius,
+        y + radius,
+        radius,
+        std::f64::consts::PI,
+        1.5 * std::f64::consts::PI,
+    );
     context.close_path();
 }
 
 pub fn paint_shapes(
     context: &cairo::Context,
-    base: &cairo::ImageSurface,
     shapes: &[Annotation],
     scale: f64,
-    offset: (f64, f64),
-    scratch: &mut HashMap<u32, cairo::ImageSurface>,
+    origin: (f64, f64),
 ) {
     context.save().ok();
-    context.translate(offset.0, offset.1);
+    context.translate(origin.0, origin.1);
     context.scale(scale, scale);
     for annotation in shapes {
-        paint_annotation(context, base, annotation, scratch);
+        paint_annotation(context, annotation);
     }
     context.restore().ok();
 }
 
-fn paint_annotation(
-    context: &cairo::Context,
-    base: &cairo::ImageSurface,
-    annotation: &Annotation,
-    scratch: &mut HashMap<u32, cairo::ImageSurface>,
-) {
+fn paint_annotation(context: &cairo::Context, annotation: &Annotation) {
     let (r, g, b) = PALETTE[annotation.color];
     context.save().ok();
     context.set_line_cap(cairo::LineCap::Round);
@@ -382,17 +452,24 @@ fn paint_annotation(
             let head = (annotation.width * 3.5).max(10.0);
             for turn in [2.6, -2.6] {
                 context.move_to(to.0, to.1);
-                context.line_to(to.0 + head * (angle + turn).cos(), to.1 + head * (angle + turn).sin());
+                context.line_to(
+                    to.0 + head * (angle + turn).cos(),
+                    to.1 + head * (angle + turn).sin(),
+                );
             }
             context.stroke().ok();
         }
-        Shape::Box { from, to } => {
+        Shape::Box { from, to, filled } => {
             context.set_source_rgb(r, g, b);
             let (x, y, w, h) = rect_of(*from, *to);
             context.rectangle(x, y, w, h);
-            context.stroke().ok();
+            if *filled {
+                context.fill().ok();
+            } else {
+                context.stroke().ok();
+            }
         }
-        Shape::Ellipse { from, to } => {
+        Shape::Ellipse { from, to, filled } => {
             context.set_source_rgb(r, g, b);
             let (x, y, w, h) = rect_of(*from, *to);
             context.save().ok();
@@ -400,7 +477,11 @@ fn paint_annotation(
             context.scale(w.max(1.0) / 2.0, h.max(1.0) / 2.0);
             context.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
             context.restore().ok();
-            context.stroke().ok();
+            if *filled {
+                context.fill().ok();
+            } else {
+                context.stroke().ok();
+            }
         }
         Shape::Stroke { points, highlighter } => {
             if *highlighter {
@@ -448,55 +529,23 @@ fn paint_annotation(
                 context.show_text(&glyph).ok();
             }
         }
-        Shape::Mosaic { from, to } => {
-            paint_mosaic(context, base, *from, *to, scratch);
+        Shape::Blur { from, to, patch } | Shape::Mosaic { from, to, patch } => {
+            let (x, y, w, h) = rect_of(*from, *to);
+            match patch {
+                Some(surface) => {
+                    context.set_source_surface(&**surface, x, y).ok();
+                    context.rectangle(x, y, w, h);
+                    context.fill().ok();
+                }
+                None => {
+                    context.set_source_rgba(0.1, 0.1, 0.12, 0.55);
+                    context.rectangle(x, y, w, h);
+                    context.fill().ok();
+                }
+            }
         }
     }
     context.restore().ok();
-}
-
-fn paint_mosaic(
-    context: &cairo::Context,
-    base: &cairo::ImageSurface,
-    from: (f64, f64),
-    to: (f64, f64),
-    scratch: &mut HashMap<u32, cairo::ImageSurface>,
-) {
-    let (x, y, w, h) = rect_of(from, to);
-    if w < 2.0 || h < 2.0 {
-        return;
-    }
-    let _ = scratch;
-    let block = 10.0;
-    let small_w = ((w / block).round() as i32).max(1);
-    let small_h = ((h / block).round() as i32).max(1);
-    let Ok(surface) = cairo::ImageSurface::create(cairo::Format::Rgb24, small_w, small_h) else {
-        return;
-    };
-    {
-        let target = gtk::cairo::Context::new(&surface).unwrap();
-        target.scale(small_w as f64 / w, small_h as f64 / h);
-        target.set_source_surface(base, -x, -y).ok();
-        target.paint().ok();
-    }
-    let pattern = cairo::SurfacePattern::create(&surface);
-    pattern.set_filter(cairo::Filter::Nearest);
-    pattern.set_matrix(cairo::Matrix::new(
-        small_w as f64 / w,
-        0.0,
-        0.0,
-        small_h as f64 / h,
-        -x * small_w as f64 / w,
-        -y * small_h as f64 / h,
-    ));
-    if let Err(error) = context.set_source(&pattern) {
-        eprintln!("glint: mosaic set_source failed: {error}");
-        return;
-    }
-    context.rectangle(x, y, w, h);
-    if let Err(error) = context.fill() {
-        eprintln!("glint: mosaic fill failed: {error}");
-    }
 }
 
 fn rect_of(from: (f64, f64), to: (f64, f64)) -> (f64, f64, f64, f64) {
@@ -515,16 +564,45 @@ pub fn start_shape(tool: Tool, at: (f64, f64), state: &mut State) -> Option<Anno
     let width = state.width;
     let color = state.color;
     let shape = match tool {
-        Tool::Arrow => Shape::Arrow { from: at, to: at },
-        Tool::Rect => Shape::Box { from: at, to: at },
-        Tool::Ellipse => Shape::Ellipse { from: at, to: at },
-        Tool::Pen => Shape::Stroke { points: vec![at], highlighter: false },
-        Tool::Highlighter => Shape::Stroke { points: vec![at], highlighter: true },
-        Tool::Mosaic => Shape::Mosaic { from: at, to: at },
+        Tool::Arrow => Shape::Arrow {
+            from: at,
+            to: at,
+        },
+        Tool::Rect => Shape::Box {
+            from: at,
+            to: at,
+            filled: state.filled,
+        },
+        Tool::Ellipse => Shape::Ellipse {
+            from: at,
+            to: at,
+            filled: state.filled,
+        },
+        Tool::Pen => Shape::Stroke {
+            points: vec![at],
+            highlighter: false,
+        },
+        Tool::Highlighter => Shape::Stroke {
+            points: vec![at],
+            highlighter: true,
+        },
+        Tool::Blur => Shape::Blur {
+            from: at,
+            to: at,
+            patch: None,
+        },
+        Tool::Mosaic => Shape::Mosaic {
+            from: at,
+            to: at,
+            patch: None,
+        },
         Tool::Marker => {
             state.markers += 1;
             state.commit(Annotation {
-                shape: Shape::Marker { at, number: state.markers },
+                shape: Shape::Marker {
+                    at,
+                    number: state.markers,
+                },
                 color,
                 width,
             });
@@ -535,7 +613,11 @@ pub fn start_shape(tool: Tool, at: (f64, f64), state: &mut State) -> Option<Anno
             return None;
         }
     };
-    Some(Annotation { shape, color, width })
+    Some(Annotation {
+        shape,
+        color,
+        width,
+    })
 }
 
 pub fn update_shape(annotation: &mut Annotation, to: (f64, f64)) {
@@ -543,21 +625,38 @@ pub fn update_shape(annotation: &mut Annotation, to: (f64, f64)) {
         Shape::Arrow { to: end, .. } => *end = to,
         Shape::Box { to: end, .. } => *end = to,
         Shape::Ellipse { to: end, .. } => *end = to,
+        Shape::Blur { to: end, .. } => *end = to,
         Shape::Mosaic { to: end, .. } => *end = to,
         Shape::Stroke { points, .. } => points.push(to),
         _ => {}
     }
 }
 
+pub fn resolve_effect(annotation: &mut Annotation, image: &crate::kwin::Image, factor: f64) {
+    match &mut annotation.shape {
+        Shape::Blur { from, to, patch } if patch.is_none() => {
+            if let Some(result) = crate::fx::blur(image, factor, *from, *to, annotation.width) {
+                *patch = crate::fx::surface(&result).map(Rc::new);
+            }
+        }
+        Shape::Mosaic { from, to, patch } if patch.is_none() => {
+            if let Some(result) = crate::fx::mosaic(image, factor, *from, *to, 10.0) {
+                *patch = crate::fx::surface(&result).map(Rc::new);
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn finish_shape(annotation: Annotation) -> Option<Annotation> {
     match &annotation.shape {
-        Shape::Arrow { from, to } | Shape::Box { from, to } | Shape::Ellipse { from, to } => {
+        Shape::Arrow { from, to } | Shape::Box { from, to, .. } | Shape::Ellipse { from, to, .. } => {
             if (from.0 - to.0).abs() < 2.0 && (from.1 - to.1).abs() < 2.0 {
                 return None;
             }
         }
-        Shape::Mosaic { from, to } => {
-            if (from.0 - to.0).abs() < 4.0 && (from.1 - to.1).abs() < 4.0 {
+        Shape::Blur { from, to, .. } | Shape::Mosaic { from, to, .. } => {
+            if (from.0 - to.0).abs() < 6.0 && (from.1 - to.1).abs() < 6.0 {
                 return None;
             }
         }
@@ -569,56 +668,4 @@ pub fn finish_shape(annotation: Annotation) -> Option<Annotation> {
         _ => {}
     }
     Some(annotation)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn gradient() -> cairo::ImageSurface {
-        let surface = cairo::ImageSurface::create(cairo::Format::Rgb24, 64, 64).unwrap();
-        let context = cairo::Context::new(&surface).unwrap();
-        for row in 0..64 {
-            let value = row as f64 / 64.0;
-            context.set_source_rgb(value, 0.2, 1.0 - value);
-            context.rectangle(0.0, row as f64, 64.0, 1.0);
-            context.fill().unwrap();
-        }
-        surface
-    }
-
-    fn pixel(surface: &mut cairo::ImageSurface, x: usize, y: usize) -> (u8, u8, u8) {
-        let stride = surface.stride() as usize;
-        let data = surface.data().unwrap();
-        let offset = y * stride + x * 4;
-        (data[offset + 2], data[offset + 1], data[offset])
-    }
-
-    #[test]
-    fn mosaic_flattens_blocks() {
-        let base = gradient();
-        let mut target = cairo::ImageSurface::create(cairo::Format::Rgb24, 64, 64).unwrap();
-        {
-            let context = cairo::Context::new(&target).unwrap();
-            context.set_source_surface(&base, 0.0, 0.0).unwrap();
-            context.paint().unwrap();
-            let shapes = vec![Annotation {
-                shape: Shape::Mosaic {
-                    from: (8.0, 8.0),
-                    to: (56.0, 56.0),
-                },
-                color: 0,
-                width: 4.0,
-            }];
-            let mut scratch = HashMap::new();
-            paint_shapes(&context, &base, &shapes, 1.0, (0.0, 0.0), &mut scratch);
-        }
-        target.flush();
-        let inside_a = pixel(&mut target, 20, 20);
-        let inside_b = pixel(&mut target, 20, 24);
-        let outside_a = pixel(&mut target, 40, 2);
-        let outside_b = pixel(&mut target, 40, 6);
-        assert_eq!(inside_a, inside_b, "pixels inside one mosaic block must match");
-        assert_ne!(outside_a, outside_b, "the untouched gradient must keep changing");
-    }
 }
