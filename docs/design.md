@@ -59,8 +59,9 @@ the pixels, so the caller can size its buffer and read the pipe to EOF. Options:
 `hide-caller-windows` is what makes a *live* translucent overlay possible: KWin renders
 a second pass with every window of the calling process filtered out, so the dim you
 selected through never reaches the file. glint used exactly that in its first version
-(verified with `scripts/e2e.sh`: RMSE 0 against the same rectangle captured with no
-overlay) and stopped using it for a faster reason, see the next section.
+and stopped using it for a faster reason, see the next section. The frozen-frame design
+keeps the same guarantee structurally: the frame is captured before the window exists,
+and `scripts/e2e.sh` asserts that the `captured` stage always precedes `presented`.
 
 ## Design
 
@@ -121,6 +122,23 @@ Two measurements made the difference: GSK's Vulkan renderer cost 100–150 ms on
 frame (cairo: 2 ms), and mapping translucent GTK windows is only possible with that
 renderer. Read the two numbers together and the frozen-frame design follows.
 
+## Memory
+
+Peak RSS is 58 MB for a 4K screen shot and 131 MB for the 7920×3997 workspace, polled
+from `VmHWM` every 2 ms by `scripts/bench.py`. The packed frame alone is 25 MB and
+95 MB, so the rest is the PNG encoder and the process.
+
+The first version held four copies at once: KWin's raw QImage (4 bytes per pixel, 506 MB
+for the workspace), the packed RGB image, a cropped clone of it and an ARGB paint
+surface. Now the pipe is read one stride row at a time straight into the packed image,
+`surface_of` builds the paint surface from a sub-rectangle without cloning it, `deliver`
+drops the frame the moment the PNG bytes exist, and a Focus patch is a quarter-size blur
+(2 MB at 4K) cached by strength and shared between shapes.
+
+The blur itself is computed once per strength on that quarter-size copy, which is what
+makes a full-frame "blur everything outside this rectangle" cost 40 ms instead of the
+half second a native-resolution pass would take.
+
 ## Design decisions worth stating
 
 - **The clipboard needs a live owner on Wayland.** The compositor asks the owner for
@@ -157,6 +175,9 @@ renderer. Read the two numbers together and the frozen-frame design follows.
    resizable crop, arrow, rect, ellipse, pen, highlighter, text, marker, separable
    Gaussian blur (cached as a patch) and mosaic, eight colours, undo/redo, and
    explicit copy/save.
+   Done in 0.3.0: Focus (blur everything outside a rectangle) and Spotlight (dim it),
+   per-tool size levels with units in the bar and tooltip, a row-streamed capture path
+   that halves peak memory, and the benchmark and end-to-end harnesses.
 3. Selection across outputs, stitched per output at its own scale.
 4. Window snap while dragging (`org.kde.KWin /KWin queryWindowInfo`).
 5. Pixel magnifier and colour readout, straight from the frozen frame.

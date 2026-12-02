@@ -9,7 +9,7 @@ no xdg-desktop-portal, no Qt, no virtual-desktop stitch.
 [![license](https://img.shields.io/badge/license-GPL--3.0--or--later-3ddc97?style=flat-square)](#license)
 [![platform](https://img.shields.io/badge/platform-Plasma%206%20%C2%B7%20Wayland-1d99f3?style=flat-square)](#requirements)
 
-![the glint editor: a crop with an arrow, a blurred heading, a text note and a numbered marker, the toolbar below](https://raw.githubusercontent.com/guitaripod/glint/master/docs/images/editor.png)
+![the glint editor: a focus blur around a sharp release-notes card, with an arrow, a text note and a numbered marker, and the toolbar below](https://raw.githubusercontent.com/guitaripod/glint/master/docs/images/editor.png)
 
 ## Numbers
 
@@ -19,38 +19,49 @@ no xdg-desktop-portal, no Qt, no virtual-desktop stitch.
 | one 4K display, saved | **68 ms** | 381 ms |
 | whole workspace, saved | **199 ms** | 3442 ms |
 
-Median of 9–13 runs on Plasma 6.8.3 with four displays (3840×2160, 1920×1200, a
-2160×3840 portrait, and a 4K TV at 200 % scale).
+Median of 9–13 runs on an idle desktop with four outputs (3840×2160, 1920×1200, a
+2160×3840 portrait, and a 4K TV at 200 % scale). Peak memory is **57 MB** for a 4K shot
+and **131 MB** for the 7920×3997 workspace, against 78 MB and 234 MB before 0.3.0.
 
 ![bar chart: glint 83 ms versus Spectacle 3400 ms for a region capture, 68 versus 381 for one 4K display](https://raw.githubusercontent.com/guitaripod/glint/master/docs/images/latency.png)
+
+The benchmark loop — 15 runs per mode, p95, peak RSS and the capture/encode split, plus
+the method — lives in [docs/benchmark.md](docs/benchmark.md). Run it yourself with
+`python3 scripts/bench.py`.
 
 ## Editing
 
 The selection opens in place — the frozen screen, dimmed outside your crop, with a
 floating toolbar next to it. The crop is resizable from any edge or corner.
 
-![the toolbar: arrow, rectangle, ellipse, pen, highlighter, text, marker, blur, mosaic, eight colours, width, fill, undo, redo, copy, save, discard, with the blur tool hovered and named](https://raw.githubusercontent.com/guitaripod/glint/master/docs/images/toolbar.png)
+![the toolbar: arrow, rectangle, ellipse, pen, highlighter, text, marker, blur, mosaic, focus, spotlight, eight colours, size, fill, undo, redo, copy, save, discard, with the focus tool hovered and named](https://raw.githubusercontent.com/guitaripod/glint/master/docs/images/toolbar.png)
 
 | | tool | key | | tool | key |
 | --- | --- | --- | --- | --- | --- |
-| → | arrow | `A` | T | text | `T` |
-| ▭ | rectangle | `R` | ① | numbered marker | `N` |
-| ◯ | ellipse | `E` | ◉ | gaussian blur | `B` |
-| ✎ | pen | `P` | ▦ | mosaic | `M` |
-| ▬ | highlighter | `H` | | | |
+| → | arrow | `A` | ▭ | rectangle | `R` |
+| ◯ | ellipse | `E` | ✎ | pen | `P` |
+| ▬ | highlighter | `H` | T | text | `T` |
+| ① | numbered marker | `N` | ◉ | gaussian blur | `B` |
+| ▦ | mosaic | `M` | ▣ | focus | `O` |
+| ◎ | spotlight | `V` | | | |
+
+**Focus** is the attention tool: drag it over the one thing that matters and everything
+else is blurred, so the eye lands where you meant. **Spotlight** does the same with a
+dim instead of a blur. The frame is blurred once at a quarter of its size and the patch
+is cached by strength, so a Focus costs about 40 ms at 4K and every Focus at that
+strength shares it.
 
 Eight colours, filled shapes `F`, `Ctrl+Z` / `Ctrl+Shift+Z` undo and redo. `[` and `]`
-step the active tool's size, and the bar shows the value: stroke thickness for the
-drawing tools, blur strength from 4 to 50 px, mosaic block from 6 to 28 px. Each tool
+step the active tool's size: stroke thickness, blur strength 4–50 px, mosaic block
+6–28 px, spotlight dim 30–90 %. The bar shows the number with its unit, each tool
 remembers its own level, disabled buttons dim, and hovering names the tool with its
 current value. `Ctrl+C` copies, `Ctrl+S` saves, `Enter` does both, `Esc` or a right
-click throws the capture away. Hover a button and it lifts, then names itself with its
-shortcut.
+click throws the capture away.
 
-Blur is a separable Gaussian (three box passes) computed once at native resolution
-and cached as a patch, so painting stays a blit; the mosaic samples the frozen frame,
-so nothing under it survives in the file. Annotations are stored in image pixels:
-a crop from a 200 %-scale output exports at 4K with strokes to match.
+Blur is a separable Gaussian (three box passes) computed once at native resolution and
+cached as a patch, so painting stays a blit; the mosaic samples the frozen frame, so
+nothing under it survives in the file. Annotations are stored in image pixels: a crop
+from a 200 %-scale output exports at 4K with strokes to match.
 
 ## Install
 
@@ -94,6 +105,9 @@ glint area x,y,w,h    an explicit rectangle
   captures one output and crops.
 - **No toolkit tax.** GSK's Vulkan renderer costs 100–150 ms on first frame; glint
   pins the cairo renderer (2 ms) and overlaps the capture with GTK init.
+- **No spare copies.** KWin's pixels are read one row at a time into the packed frame,
+  the paint surface is built straight from a sub-rectangle, and the frame is dropped as
+  soon as the PNG exists, so a 4K shot peaks at 57 MB.
 
 Design notes, budgets and the measured component breakdown: [docs/design.md](docs/design.md).
 

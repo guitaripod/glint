@@ -113,7 +113,7 @@ fn document(context: &cairo::Context) {
     text(context, "Release notes", 640.0, 372.0, 54.0, (0.95, 0.96, 0.98), 0.95, true);
     text(
         context,
-        "glint 0.2.2  ·  KDE Plasma 6  ·  Wayland",
+        "glint 0.3.0  ·  KDE Plasma 6  ·  Wayland",
         640.0,
         420.0,
         26.0,
@@ -175,7 +175,7 @@ fn details(context: &cairo::Context) {
     context.set_source_rgba(0.20, 0.89, 0.61, 0.18);
     rounded(context, 1606.0, 318.0, 92.0, 30.0, 15.0);
     context.fill().unwrap();
-    text(context, "v0.2.2", 1618.0, 340.0, 17.0, (0.20, 0.89, 0.61), 1.0, true);
+    text(context, "v0.3.0", 1618.0, 340.0, 17.0, (0.20, 0.89, 0.61), 1.0, true);
     for (index, (label, value)) in [
         ("Status", "Ready"),
         ("Owner", "Marcus"),

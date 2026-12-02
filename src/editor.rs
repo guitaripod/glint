@@ -1,8 +1,8 @@
 use gtk::cairo;
 use std::rc::Rc;
 
-pub const BUTTON: f64 = 46.0;
-pub const GAP: f64 = 7.0;
+pub const BUTTON: f64 = 44.0;
+pub const GAP: f64 = 5.0;
 pub const PAD: f64 = 10.0;
 
 pub const PALETTE: [(f64, f64, f64); 8] = [
@@ -1289,6 +1289,32 @@ mod tests {
                 assert_eq!(*two_frame, (32.0, 32.0));
             }
             _ => panic!("both focus shapes should carry a patch"),
+        }
+    }
+
+    #[test]
+    fn a_focus_drag_resolves_to_a_shared_patch() {
+        let image = crate::kwin::Image {
+            width: 40,
+            height: 40,
+            rgb: vec![90u8; 40 * 40 * 3],
+            scale: 1.0,
+            screen: None,
+        };
+        let mut state = super::State::new();
+        state.tool = super::Tool::Focus;
+        let mut annotation = super::start_shape(super::Tool::Focus, (4.0, 4.0), &mut state).unwrap();
+        super::update_shape(&mut annotation, (30.0, 28.0));
+        let mut annotation = super::finish_shape(annotation).unwrap();
+        let mut cache = std::collections::HashMap::new();
+        super::resolve_effect(&mut annotation, &image, 1.0, &mut cache);
+        match annotation.shape {
+            super::Shape::Focus {
+                patch: Some(_),
+                frame,
+                ..
+            } => assert_eq!(frame, (40.0, 40.0)),
+            _ => panic!("a committed focus drag must carry a frame and a patch"),
         }
     }
 
