@@ -20,17 +20,15 @@ pub struct Image {
 
 pub struct Client {
     connection: Connection,
-    version: u32,
 }
 
-pub enum Target<'a> {
+pub enum Target {
     Area {
         x: i32,
         y: i32,
         width: u32,
         height: u32,
     },
-    Screen(&'a str),
     ActiveScreen,
     ActiveWindow,
     Workspace,
@@ -39,19 +37,12 @@ pub enum Target<'a> {
 impl Client {
     pub fn connect() -> Result<Self> {
         let connection = Connection::session().context("no session bus")?;
-        let mut client = Self {
-            connection,
-            version: 0,
-        };
+        let client = Self { connection };
         client.probe()?;
         Ok(client)
     }
 
-    pub fn can_hide_caller_windows(&self) -> bool {
-        self.version >= 5
-    }
-
-    fn probe(&mut self) -> Result<()> {
+    fn probe(&self) -> Result<()> {
         let reply = self
             .connection
             .call_method(
@@ -68,11 +59,10 @@ impl Client {
         if version < 2 {
             bail!("KWin ScreenShot2 reports version {version}; KDE Plasma 6 is required");
         }
-        self.version = version;
         Ok(())
     }
 
-    pub fn capture(&self, target: Target<'_>, native: bool, cursor: bool) -> Result<Image> {
+    pub fn capture(&self, target: Target, native: bool, cursor: bool) -> Result<Image> {
         let (read_end, write_end) = make_pipe()?;
         let mut options: HashMap<&str, Value<'static>> = HashMap::new();
         options.insert("include-cursor", Value::from(cursor));
@@ -94,13 +84,6 @@ impl Client {
                 Some(IFACE),
                 "CaptureArea",
                 &(x, y, width, height, &options, pipe),
-            ),
-            Target::Screen(name) => self.connection.call_method(
-                Some(SERVICE),
-                PATH,
-                Some(IFACE),
-                "CaptureScreen",
-                &(name, &options, pipe),
             ),
             Target::ActiveScreen => self.connection.call_method(
                 Some(SERVICE),

@@ -101,7 +101,7 @@ fn capture_region(options: Options) -> Result<()> {
     deliver(cropped, &options, started.elapsed())
 }
 
-fn capture_preset(options: Options, target: Target<'_>, native: bool) -> Result<()> {
+fn capture_preset(options: Options, target: Target, native: bool) -> Result<()> {
     trace_stage("preset-enter");
     let client = Client::connect()?;
     trace_stage("bus-connected");

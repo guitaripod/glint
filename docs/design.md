@@ -56,9 +56,11 @@ the pixels, so the caller can size its buffer and read the pipe to EOF. Options:
   (`ScreenShotManager::takeScreenShot(area, flags, pidToHide)`), so the tool's own
   overlay can stay on screen during the capture. No hide/show flash, no freeze.
 
-That last option is the key to the interaction model: the selection overlay never has
-to be anything but a translucent dim layer over the live desktop, because the pixels
-are captured by a second render pass that does not contain the overlay.
+`hide-caller-windows` is what makes a *live* translucent overlay possible: KWin renders
+a second pass with every window of the calling process filtered out, so the dim you
+selected through never reaches the file. glint used exactly that in its first version
+(verified with `scripts/e2e.sh`: RMSE 0 against the same rectangle captured with no
+overlay) and stopped using it for a faster reason, see the next section.
 
 ## Design
 
