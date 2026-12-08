@@ -1,3 +1,4 @@
+mod dimmer;
 mod editor;
 mod fx;
 mod kwin;

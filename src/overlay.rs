@@ -189,11 +189,32 @@ fn crosshair_line() -> gtk::Box {
     line
 }
 
+struct SelectionLayer {
+    dimmer: crate::dimmer::Dimmer,
+    hint: gtk::Label,
+}
+
+impl SelectionLayer {
+    fn new() -> Self {
+        let hint = gtk::Label::new(Some("drag to select   ·   Esc to cancel"));
+        hint.add_css_class("glint-hint");
+        hint.set_can_target(false);
+        hint.set_halign(gtk::Align::Center);
+        hint.set_valign(gtk::Align::End);
+        hint.set_margin_bottom(48);
+        Self {
+            dimmer: crate::dimmer::Dimmer::new(),
+            hint,
+        }
+    }
+}
+
 struct Session {
     application: gtk::Application,
     window: gtk::ApplicationWindow,
     area: gtk::DrawingArea,
     crosshair: RefCell<Option<Crosshair>>,
+    selection_layer: RefCell<Option<SelectionLayer>>,
     monitor: gtk::gdk::Monitor,
     phase: RefCell<Phase>,
     frame: RefCell<Option<Frame>>,
@@ -280,6 +301,7 @@ pub fn run(
                 .build(),
             area: gtk::DrawingArea::new(),
             crosshair: RefCell::new(None),
+            selection_layer: RefCell::new(None),
             monitor,
             phase: RefCell::new(Phase::Selecting),
             frame: RefCell::new(Some(frame)),
@@ -320,6 +342,7 @@ fn install_styles(display: &gtk::gdk::Display) {
     provider.load_from_data(
         "window.glint-overlay { background-color: #000000; }
          window.glint-overlay drawingarea { background-color: #000000; }
+         .glint-hint { background-color: rgba(23, 23, 28, 0.88); color: rgba(255, 255, 255, 0.95); font: bold 13px Inter; padding: 5px 9px; }
          .glint-crosshair-line { background-color: rgba(255, 255, 255, 0.55); }",
     );
     gtk::style_context_add_provider_for_display(
@@ -351,11 +374,19 @@ fn build_window(session: &Rc<Session>, outcome: &Outcome) {
     let crosshair = Crosshair::new();
     let overlay = gtk::Overlay::new();
     overlay.set_child(Some(&session.area));
+    let selection_layer = SelectionLayer::new();
+    overlay.add_overlay(&selection_layer.dimmer);
+    overlay.add_overlay(&selection_layer.hint);
     overlay.add_overlay(&crosshair.layer);
     session.window.set_child(Some(&overlay));
     *session.crosshair.borrow_mut() = Some(crosshair);
+    *session.selection_layer.borrow_mut() = Some(selection_layer);
 
     let session_for_draw = session.clone();
+    session.area.connect_resize({
+        let session = session.clone();
+        move |_, _, _| refresh_selection(&session)
+    });
     session.area.set_draw_func(move |_, context, width, height| {
         paint(&session_for_draw, context, width, height);
     });
@@ -440,6 +471,7 @@ fn start_sweep(session: &Rc<Session>, outcome: &Outcome) {
         return;
     };
     let full = spec == "full";
+    let drag = spec == "drag";
     let spec_is_idle = spec == "idle";
     let duration = std::time::Duration::from_millis(
         std::env::var("GLINT_SWEEP_MS")
@@ -501,6 +533,12 @@ fn start_sweep(session: &Rc<Session>, outcome: &Outcome) {
         let y = (height * 0.5 * (1.0 + (now * 3.1).cos())).clamp(0.0, height - 1.0);
         *session.cursor.borrow_mut() = (x, y);
         *session.cursor_seen.borrow_mut() = true;
+        if drag {
+            let origin = (width * 0.1, height * 0.1);
+            let rect = Rect::from_corners(origin.0, origin.1, x, y, (width, height));
+            session.selection.replace(rect);
+            refresh_selection(&session);
+        }
         if full {
             area.queue_draw();
         } else {
@@ -590,11 +628,17 @@ fn wire_pointer(session: &Rc<Session>, outcome: &Outcome) {
                 index.map(|_| std::time::Instant::now());
             arm_animation(&session_for_motion);
         }
-        if crosshair_visible(&session_for_motion) {
+        if matches!(*session_for_motion.phase.borrow(), Phase::Selecting) {
             refresh_crosshair(&session_for_motion);
         } else {
             session_for_motion.area.queue_draw();
         }
+    });
+    let session_for_enter = session.clone();
+    motion.connect_enter(move |_, x, y| {
+        *session_for_enter.cursor.borrow_mut() = (x, y);
+        *session_for_enter.cursor_seen.borrow_mut() = true;
+        refresh_crosshair(&session_for_enter);
     });
     session.area.add_controller(motion);
 
@@ -663,8 +707,8 @@ fn wire_pointer(session: &Rc<Session>, outcome: &Outcome) {
                     bounds,
                 );
                 session_for_update.selection.replace(rect);
+                refresh_selection(&session_for_update);
                 refresh_crosshair(&session_for_update);
-                session_for_update.area.queue_draw();
             }
             Drag::Resizing(edge) => {
                 let Some((origin_x, origin_y, original)) = *session_for_update.resize_origin.borrow()
@@ -710,8 +754,8 @@ fn wire_pointer(session: &Rc<Session>, outcome: &Outcome) {
                     begin_editing(&session_for_end);
                 } else {
                     session_for_end.selection.replace(Rect::default());
+                    refresh_selection(&session_for_end);
                     refresh_crosshair(&session_for_end);
-                    session_for_end.area.queue_draw();
                 }
             }
             Drag::Resizing(_) => {
@@ -890,6 +934,28 @@ fn refresh_crosshair(session: &Session) {
         (0.0, y.round().clamp(0.0, (height - 1) as f64)),
     );
     crosshair.layer.set_visible(true);
+}
+
+/// Dims and rings the selection through the scene graph; the frozen frame underneath is
+/// never repainted while a region is dragged.
+fn refresh_selection(session: &Session) {
+    let layer_ref = session.selection_layer.borrow();
+    let Some(parts) = layer_ref.as_ref() else {
+        return;
+    };
+    let selecting = matches!(*session.phase.borrow(), Phase::Selecting);
+    let selection = *session.selection.borrow();
+    let usable = selecting && selection.is_usable();
+    parts.dimmer.set_visible(selecting);
+    parts.hint.set_visible(selecting && !usable);
+    parts.dimmer.set_hole(usable.then(|| {
+        (
+            selection.x.round() as i32,
+            selection.y.round() as i32,
+            selection.right().round() as i32,
+            selection.bottom().round() as i32,
+        )
+    }));
 }
 
 /// Places one hairline. The line is a widget of its own so that moving it damages a
@@ -1185,6 +1251,7 @@ fn handle_click(
 fn begin_editing(session: &Rc<Session>) {
     *session.phase.borrow_mut() = Phase::Editing;
     session.window.set_cursor_from_name(Some("crosshair"));
+    refresh_selection(session);
     refresh_crosshair(session);
     session.area.queue_draw();
     crate::trace_stage("editing");
@@ -1212,15 +1279,6 @@ fn paint(session: &Session, context: &cairo::Context, width: i32, height: i32) {
     let selection = *session.selection.borrow();
     match *session.phase.borrow() {
         Phase::Selecting => {
-            if selection.is_usable() {
-                dim_outside(context, selection, width, height, 0.35);
-                paint_border(context, selection);
-            } else {
-                context.set_source_rgba(0.0, 0.0, 0.0, 0.35);
-                context.rectangle(0.0, 0.0, width, height);
-                context.fill().ok();
-                paint_hint(context, width, height);
-            }
         }
         Phase::Editing => {
             dim_outside(context, selection, width, height, 0.60);
@@ -1329,18 +1387,6 @@ fn dim_outside(context: &cairo::Context, rect: Rect, width: f64, height: f64, al
     context.fill().ok();
 }
 
-fn paint_border(context: &cairo::Context, rect: Rect) {
-    context.save().ok();
-    context.set_line_width(1.0);
-    context.set_source_rgba(0.0, 0.0, 0.0, 0.45);
-    context.rectangle(rect.x - 0.5, rect.y - 0.5, rect.width + 1.0, rect.height + 1.0);
-    context.stroke().ok();
-    context.set_source_rgba(1.0, 1.0, 1.0, 0.95);
-    context.rectangle(rect.x, rect.y, rect.width, rect.height);
-    context.stroke().ok();
-    context.restore().ok();
-}
-
 fn paint_handles(context: &cairo::Context, rect: Rect) {
     let points = [
         (rect.x, rect.y),
@@ -1361,44 +1407,6 @@ fn paint_handles(context: &cairo::Context, rect: Rect) {
         context.set_line_width(1.0);
         context.arc(x, y, 4.5, 0.0, std::f64::consts::TAU);
         context.stroke().ok();
-    }
-    context.restore().ok();
-}
-
-fn paint_hint(context: &cairo::Context, width: f64, height: f64) {
-    let text = "drag to select   ·   Esc to cancel";
-    context.save().ok();
-    context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-    context.set_font_size(13.0);
-    if let Ok(extents) = context.text_extents(text) {
-        let x = (width - extents.width()) / 2.0;
-        let y = height - 48.0;
-        draw_chip(context, text, x, y);
-    }
-    context.restore().ok();
-}
-
-fn draw_chip(context: &cairo::Context, text: &str, x: f64, y: f64) {
-    context.save().ok();
-    context.select_font_face("Inter", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
-    context.set_font_size(13.0);
-    if let Ok(extents) = context.text_extents(text) {
-        let padding_x = 7.0;
-        let padding_y = 4.0;
-        context.set_source_rgba(0.09, 0.09, 0.11, 0.88);
-        context.rectangle(
-            x,
-            y,
-            extents.width() + padding_x * 2.0,
-            extents.height() + padding_y * 2.0 + 2.0,
-        );
-        context.fill().ok();
-        context.set_source_rgba(1.0, 1.0, 1.0, 0.95);
-        context.move_to(
-            x + padding_x - extents.x_bearing(),
-            y + padding_y - extents.y_bearing(),
-        );
-        context.show_text(text).ok();
     }
     context.restore().ok();
 }
