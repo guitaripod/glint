@@ -155,10 +155,45 @@ enum Drag {
     Resizing(Edge),
 }
 
+struct Crosshair {
+    layer: gtk::Fixed,
+    vertical: gtk::Box,
+    horizontal: gtk::Box,
+    extent: std::cell::Cell<(i32, i32)>,
+}
+
+impl Crosshair {
+    fn new() -> Self {
+        let layer = gtk::Fixed::new();
+        layer.set_can_target(false);
+        layer.set_can_focus(false);
+        layer.set_visible(false);
+        let vertical = crosshair_line();
+        let horizontal = crosshair_line();
+        layer.put(&vertical, 0.0, 0.0);
+        layer.put(&horizontal, 0.0, 0.0);
+        Self {
+            layer,
+            vertical,
+            horizontal,
+            extent: std::cell::Cell::new((0, 0)),
+        }
+    }
+}
+
+fn crosshair_line() -> gtk::Box {
+    let line = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+    line.add_css_class("glint-crosshair-line");
+    line.set_can_target(false);
+    line.set_can_focus(false);
+    line
+}
+
 struct Session {
     application: gtk::Application,
     window: gtk::ApplicationWindow,
     area: gtk::DrawingArea,
+    crosshair: RefCell<Option<Crosshair>>,
     monitor: gtk::gdk::Monitor,
     phase: RefCell<Phase>,
     frame: RefCell<Option<Frame>>,
@@ -180,6 +215,9 @@ struct Session {
     hover_alpha: std::cell::Cell<f64>,
     tip_alpha: std::cell::Cell<f64>,
     scroll_accum: std::cell::Cell<f64>,
+    ticking: std::cell::Cell<bool>,
+    paints: std::cell::Cell<u32>,
+    paint_micros: std::cell::Cell<u64>,
 }
 
 pub fn run(
@@ -241,6 +279,7 @@ pub fn run(
                 .can_focus(true)
                 .build(),
             area: gtk::DrawingArea::new(),
+            crosshair: RefCell::new(None),
             monitor,
             phase: RefCell::new(Phase::Selecting),
             frame: RefCell::new(Some(frame)),
@@ -262,6 +301,9 @@ pub fn run(
             hover_alpha: std::cell::Cell::new(0.0),
             tip_alpha: std::cell::Cell::new(0.0),
             scroll_accum: std::cell::Cell::new(0.0),
+            ticking: std::cell::Cell::new(false),
+            paints: std::cell::Cell::new(0),
+            paint_micros: std::cell::Cell::new(0),
         });
 
         build_window(&session, &outcome_for_activate);
@@ -277,7 +319,8 @@ fn install_styles(display: &gtk::gdk::Display) {
     let provider = gtk::CssProvider::new();
     provider.load_from_data(
         "window.glint-overlay { background-color: #000000; }
-         window.glint-overlay drawingarea { background-color: #000000; }",
+         window.glint-overlay drawingarea { background-color: #000000; }
+         .glint-crosshair-line { background-color: rgba(255, 255, 255, 0.55); }",
     );
     gtk::style_context_add_provider_for_display(
         display,
@@ -304,7 +347,13 @@ fn build_window(session: &Rc<Session>, outcome: &Outcome) {
     session.window.set_title(Some("glint"));
     session.area.set_hexpand(true);
     session.area.set_vexpand(true);
-    session.window.set_child(Some(&session.area));
+
+    let crosshair = Crosshair::new();
+    let overlay = gtk::Overlay::new();
+    overlay.set_child(Some(&session.area));
+    overlay.add_overlay(&crosshair.layer);
+    session.window.set_child(Some(&overlay));
+    *session.crosshair.borrow_mut() = Some(crosshair);
 
     let session_for_draw = session.clone();
     session.area.set_draw_func(move |_, context, width, height| {
@@ -315,43 +364,165 @@ fn build_window(session: &Rc<Session>, outcome: &Outcome) {
     wire_scroll(session);
     wire_keyboard(session, outcome);
     start_animation(session);
+    start_sweep(session, outcome);
     crate::trace_stage("window-built");
 }
 
 fn start_animation(session: &Rc<Session>) {
+    arm_animation(session);
+}
+
+/// Keeps the hover and tooltip fades on the frame clock only while one is in flight.
+/// A live tick callback makes the cairo renderer commit a frame of the whole frozen
+/// frame every refresh, so it must not outlive the animation it serves.
+fn arm_animation(session: &Rc<Session>) {
+    if session.ticking.replace(true) {
+        return;
+    }
     let weak = Rc::downgrade(session);
     session.area.add_tick_callback(move |area, _clock| {
         let Some(session) = weak.upgrade() else {
             return gtk::glib::ControlFlow::Break;
         };
-        let now = std::time::Instant::now();
-        let hovering = session.hover.borrow().is_some();
-        let mut changed = false;
-
-        let target = if hovering { 1.0 } else { 0.0 };
-        let mut alpha = session.hover_alpha.get();
-        if (alpha - target).abs() > 0.01 {
-            alpha += (target - alpha) * 0.28;
-            session.hover_alpha.set(alpha);
-            changed = true;
-        }
-
-        let tip_target = match (*session.hover_since.borrow(), hovering) {
-            (Some(since), true) if now.duration_since(since).as_millis() > 320 => 1.0,
-            _ => 0.0,
-        };
-        let mut tip = session.tip_alpha.get();
-        if (tip - tip_target).abs() > 0.02 {
-            tip += (tip_target - tip) * 0.22;
-            session.tip_alpha.set(tip);
-            changed = true;
-        }
-
+        let (changed, keep) = step_animation(&session);
         if changed {
             area.queue_draw();
         }
+        if keep {
+            gtk::glib::ControlFlow::Continue
+        } else {
+            session.ticking.set(false);
+            gtk::glib::ControlFlow::Break
+        }
+    });
+}
+
+/// Advances the fades by one frame, and reports whether anything moved and whether the
+/// clock still has work to do.
+fn step_animation(session: &Session) -> (bool, bool) {
+    let now = std::time::Instant::now();
+    let hovering = session.hover.borrow().is_some();
+    let mut changed = false;
+
+    let target = if hovering { 1.0 } else { 0.0 };
+    let mut alpha = session.hover_alpha.get();
+    if (alpha - target).abs() > 0.01 {
+        alpha += (target - alpha) * 0.28;
+        session.hover_alpha.set(alpha);
+        changed = true;
+    } else if alpha != target {
+        session.hover_alpha.set(target);
+        changed = true;
+    }
+
+    let tip_target = match (*session.hover_since.borrow(), hovering) {
+        (Some(since), true) if now.duration_since(since).as_millis() > 320 => 1.0,
+        _ => 0.0,
+    };
+    let mut tip = session.tip_alpha.get();
+    if (tip - tip_target).abs() > 0.02 {
+        tip += (tip_target - tip) * 0.22;
+        session.tip_alpha.set(tip);
+        changed = true;
+    } else if tip != tip_target {
+        session.tip_alpha.set(tip_target);
+        changed = true;
+    }
+
+    (changed, hovering || session.hover_alpha.get() != 0.0 || session.tip_alpha.get() != 0.0)
+}
+
+/// Drives a pointer across the screen at frame cadence so the cost of one crosshair
+/// motion can be measured without a hand on the mouse. `GLINT_SWEEP=full` reproduces
+/// the old path, which repainted the whole frozen frame for every motion.
+fn start_sweep(session: &Rc<Session>, outcome: &Outcome) {
+    let Some(spec) = std::env::var_os("GLINT_SWEEP") else {
+        return;
+    };
+    let full = spec == "full";
+    let spec_is_idle = spec == "idle";
+    let duration = std::time::Duration::from_millis(
+        std::env::var("GLINT_SWEEP_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(2500),
+    );
+    let started = std::time::Instant::now();
+    let weak = Rc::downgrade(session);
+    let outcome = outcome.clone();
+    let frames = std::cell::Cell::new(0u64);
+    let baseline: std::cell::Cell<Option<(u32, u64, u64)>> = std::cell::Cell::new(None);
+    session.area.add_tick_callback(move |area, clock| {
+        let Some(session) = weak.upgrade() else {
+            return gtk::glib::ControlFlow::Break;
+        };
+        let elapsed = started.elapsed();
+        let (paints, micros, cpu_base) = match baseline.get() {
+            Some(base) => base,
+            None => {
+                let base = (
+                    session.paints.get(),
+                    session.paint_micros.get(),
+                    process_micros(),
+                );
+                baseline.set(Some(base));
+                base
+            }
+        };
+        if elapsed >= duration {
+            let paints = session.paints.get().saturating_sub(paints);
+            let micros = session.paint_micros.get().saturating_sub(micros);
+            let seconds = elapsed.as_secs_f64();
+            let cpu = process_micros().saturating_sub(cpu_base);
+            eprintln!(
+                "glint: sweep {} frames in {} ms ({:.0} fps, clock {:.0} fps) on {}×{}, {} paints of {} µs each, {} µs of cpu per frame{}",
+                frames.get(),
+                elapsed.as_millis(),
+                frames.get() as f64 / seconds.max(f64::EPSILON),
+                clock.fps(),
+                area.width(),
+                area.height(),
+                paints,
+                micros / paints.max(1) as u64,
+                cpu / frames.get().max(1),
+                if full { ", full repaint per motion" } else { "" },
+            );
+            cancel(&session, &outcome);
+            return gtk::glib::ControlFlow::Break;
+        }
+        frames.set(frames.get() + 1);
+        if spec_is_idle {
+            return gtk::glib::ControlFlow::Continue;
+        }
+        let width = area.width().max(1) as f64;
+        let height = area.height().max(1) as f64;
+        let now = elapsed.as_secs_f64();
+        let x = (width * 0.5 * (1.0 + (now * 2.3).sin())).clamp(0.0, width - 1.0);
+        let y = (height * 0.5 * (1.0 + (now * 3.1).cos())).clamp(0.0, height - 1.0);
+        *session.cursor.borrow_mut() = (x, y);
+        *session.cursor_seen.borrow_mut() = true;
+        if full {
+            area.queue_draw();
+        } else {
+            refresh_crosshair(&session);
+        }
         gtk::glib::ControlFlow::Continue
     });
+}
+
+/// Process CPU time in microseconds, the honest cost of a frame on a busy box where the
+/// compositor, not the client, decides how often frames may be presented.
+fn process_micros() -> u64 {
+    let mut time = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe {
+        if libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) != 0 {
+            return 0;
+        }
+    }
+    time.tv_sec as u64 * 1_000_000 + time.tv_nsec as u64 / 1_000
 }
 
 fn present(session: &Rc<Session>, outcome: &Outcome) {
@@ -417,8 +588,13 @@ fn wire_pointer(session: &Rc<Session>, outcome: &Outcome) {
             *session_for_motion.hover.borrow_mut() = index;
             *session_for_motion.hover_since.borrow_mut() =
                 index.map(|_| std::time::Instant::now());
+            arm_animation(&session_for_motion);
         }
-        session_for_motion.area.queue_draw();
+        if crosshair_visible(&session_for_motion) {
+            refresh_crosshair(&session_for_motion);
+        } else {
+            session_for_motion.area.queue_draw();
+        }
     });
     session.area.add_controller(motion);
 
@@ -487,6 +663,7 @@ fn wire_pointer(session: &Rc<Session>, outcome: &Outcome) {
                     bounds,
                 );
                 session_for_update.selection.replace(rect);
+                refresh_crosshair(&session_for_update);
                 session_for_update.area.queue_draw();
             }
             Drag::Resizing(edge) => {
@@ -533,6 +710,7 @@ fn wire_pointer(session: &Rc<Session>, outcome: &Outcome) {
                     begin_editing(&session_for_end);
                 } else {
                     session_for_end.selection.replace(Rect::default());
+                    refresh_crosshair(&session_for_end);
                     session_for_end.area.queue_draw();
                 }
             }
@@ -673,6 +851,51 @@ fn update_cursor(session: &Session, x: f64, y: f64) {
         *current = name.to_string();
         session.window.set_cursor_from_name(Some(name));
     }
+}
+
+/// The crosshair aid is only worn while there is nothing else to aim at.
+fn crosshair_visible(session: &Session) -> bool {
+    matches!(*session.phase.borrow(), Phase::Selecting)
+        && !session.selection.borrow().is_usable()
+        && *session.cursor_seen.borrow()
+}
+
+/// Moves the two hairlines with the pointer by dragging two one-pixel widgets, so a
+/// motion only damages a line instead of repainting the frozen frame.
+fn refresh_crosshair(session: &Session) {
+    let crosshair_ref = session.crosshair.borrow();
+    let Some(crosshair) = crosshair_ref.as_ref() else {
+        return;
+    };
+    if !crosshair_visible(session) {
+        crosshair.layer.set_visible(false);
+        return;
+    }
+    let (x, y) = *session.cursor.borrow();
+    let width = session.area.width().max(1);
+    let height = session.area.height().max(1);
+    if crosshair.extent.get() != (width, height) {
+        crosshair.vertical.set_size_request(1, height);
+        crosshair.horizontal.set_size_request(width, 1);
+        crosshair.extent.set((width, height));
+    }
+    place_line(
+        &crosshair.layer,
+        &crosshair.vertical,
+        (x.round().clamp(0.0, (width - 1) as f64), 0.0),
+    );
+    place_line(
+        &crosshair.layer,
+        &crosshair.horizontal,
+        (0.0, y.round().clamp(0.0, (height - 1) as f64)),
+    );
+    crosshair.layer.set_visible(true);
+}
+
+/// Places one hairline. The line is a widget of its own so that moving it damages a
+/// one-pixel strip, never the frozen frame underneath.
+fn place_line(layer: &gtk::Fixed, line: &gtk::Box, at: (f64, f64)) {
+    layer.move_(line, at.0, at.1);
 }
 
 fn wire_scroll(session: &Rc<Session>) {
@@ -962,6 +1185,7 @@ fn handle_click(
 fn begin_editing(session: &Rc<Session>) {
     *session.phase.borrow_mut() = Phase::Editing;
     session.window.set_cursor_from_name(Some("crosshair"));
+    refresh_crosshair(session);
     session.area.queue_draw();
     crate::trace_stage("editing");
 }
@@ -995,9 +1219,6 @@ fn paint(session: &Session, context: &cairo::Context, width: i32, height: i32) {
                 context.set_source_rgba(0.0, 0.0, 0.0, 0.35);
                 context.rectangle(0.0, 0.0, width, height);
                 context.fill().ok();
-                if *session.cursor_seen.borrow() {
-                    paint_crosshair(session, context, width, height);
-                }
                 paint_hint(context, width, height);
             }
         }
@@ -1008,8 +1229,13 @@ fn paint(session: &Session, context: &cairo::Context, width: i32, height: i32) {
             paint_bar(session, context, width, height, selection);
         }
     }
-    if std::env::var_os("GLINT_TRACE").is_some() && started.elapsed().as_micros() > 2000 {
-        eprintln!("glint: frame painted in {} µs", started.elapsed().as_micros());
+    let elapsed = started.elapsed();
+    session.paints.set(session.paints.get() + 1);
+    session
+        .paint_micros
+        .set(session.paint_micros.get() + elapsed.as_micros() as u64);
+    if std::env::var_os("GLINT_TRACE").is_some() && elapsed.as_micros() > 2000 {
+        eprintln!("glint: frame painted in {} µs", elapsed.as_micros());
     }
 }
 
@@ -1136,19 +1362,6 @@ fn paint_handles(context: &cairo::Context, rect: Rect) {
         context.arc(x, y, 4.5, 0.0, std::f64::consts::TAU);
         context.stroke().ok();
     }
-    context.restore().ok();
-}
-
-fn paint_crosshair(session: &Session, context: &cairo::Context, width: f64, height: f64) {
-    let (x, y) = *session.cursor.borrow();
-    context.save().ok();
-    context.set_line_width(1.0);
-    context.set_source_rgba(1.0, 1.0, 1.0, 0.55);
-    context.move_to(x.round() + 0.5, 0.0);
-    context.line_to(x.round() + 0.5, height);
-    context.move_to(0.0, y.round() + 0.5);
-    context.line_to(width, y.round() + 0.5);
-    context.stroke().ok();
     context.restore().ok();
 }
 

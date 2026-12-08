@@ -46,9 +46,6 @@ fn main() {
     PROCESS_START.get_or_init(std::time::Instant::now);
     std::env::set_var("GTK_A11Y", "none");
     std::env::set_var("GDK_BACKEND", "wayland");
-    if std::env::var_os("GSK_RENDERER").is_none() {
-        std::env::set_var("GSK_RENDERER", "cairo");
-    }
     let options = match Options::parse(std::env::args().skip(1)) {
         Ok(options) => options,
         Err(error) => {
